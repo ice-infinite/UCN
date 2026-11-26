@@ -47,15 +47,20 @@ static ucn_result_t current(ucn_i_native_capability_t *c, uint64_t now)
     r = ucn_i_callback_gate_view(c->config.callback_gate, &busy, &claim);
     if (r != UCN_OK || busy) return UCN_ERR_STATE;
     if (c->stopped) return UCN_ERR_STATE;
-    if (now >= c->config.deadline_us) return UCN_ERR_TIMEOUT;
+    if (now >= c->config.deadline_us) {
+        c->now_us = now; /* A later call cannot move past the observed deadline backwards. */
+        return UCN_ERR_TIMEOUT;
+    }
     r = ucn_i_adapter_link_snapshot(c->config.adapter, c->config.link_slot, &generation, &mtu, &ready);
     if (r != UCN_OK) return r;
-    if (!ready || generation != c->config.link_generation || mtu < 120U ||
+    if (generation != c->config.link_generation) return UCN_ERR_SECURITY;
+    if (!ready || mtu < 120U ||
         c->config.local_record.link.link_frame_mtu > mtu ||
         c->config.local_record.link.processing_frame_mtu > UCN_ADAPTER_FRAME_BYTES ||
         c->config.local_record.link.link_frame_mtu < 120U ||
         c->config.local_record.link.processing_frame_mtu < 120U) return UCN_ERR_STATE;
-    r = ucn_i_native_join_bindings_current(c->config.join_parents, now, &c->parents);
+    r = ucn_i_native_join_bindings_on_link(c->config.join_parents, c->config.link_slot,
+        c->config.physical_peer, c->config.link_generation, now, &c->parents);
     if (r != UCN_OK) return r;
     memset(&c->facts, 0, sizeof(c->facts));
     binding(&c->facts.local, &c->parents.local); binding(&c->facts.peer, &c->parents.peer);
@@ -63,6 +68,8 @@ static ucn_result_t current(ucn_i_native_capability_t *c, uint64_t now)
     c->facts.policy_generation = c->config.candidate.policy_generation;
     r = ucn_i_security_session_get(c->config.security, c->config.session, &c->session_view);
     if (r != UCN_OK) return r;
+    if (c->session_view.phase != UCN_I_SECURITY_SESSION_ACTIVE) return UCN_ERR_SECURITY;
+    if (now >= c->session_view.expires_at_us) return UCN_ERR_TIMEOUT;
     r = ucn_i_security_session_candidate_get(c->config.security, c->config.session, &c->actual_candidate);
     if (r != UCN_OK) return r;
     r = ucn_i_security_record_encode(c->config.security->realm_id, &c->actual_candidate, c->actual_candidate_record);
@@ -71,8 +78,7 @@ static ucn_result_t current(ucn_i_native_capability_t *c, uint64_t now)
     if (r != UCN_OK) return UCN_ERR_SECURITY;
     if (memcmp(c->actual_candidate_record, c->expected_candidate_record, UCN_I_SECURITY_RECORD_BYTES) != 0)
         return UCN_ERR_SECURITY;
-    if (c->session_view.phase != UCN_I_SECURITY_SESSION_ACTIVE ||
-        c->session_view.session_generation != c->config.candidate.session_generation ||
+    if (c->session_view.session_generation != c->config.candidate.session_generation ||
         c->session_view.expires_at_us != c->config.candidate.expires_at_us ||
         c->session_view.origin_level != c->config.candidate.origin_level ||
         c->session_view.hop_profile != UCN_I_HOP_PROFILE_H1 ||
@@ -354,6 +360,131 @@ static void remember_request(ucn_i_native_capability_t *c, const ucn_i_adapter_r
     c->fragment_origin_bitmap = 0U;
 }
 
+static ucn_result_t validate_advertise(ucn_i_native_capability_t *c, const uint8_t *body)
+{
+    /* A rejected advertisement must not replace the record used by SELECT. */
+    ucn_result_t r = ucn_i_capability_record_decode(body, &c->cached.record);
+    if (r == UCN_OK) r = ucn_i_capability_digest(&c->cached.record, c->cached.digest);
+    if (r != UCN_OK || (!c->config.device &&
+        (c->cached.record.capability_generation != c->summary.capability_generation ||
+         c->cached.record.link.link_instance_generation != c->summary.link_instance_generation ||
+         memcmp(c->cached.digest, c->summary.digest, 16U) != 0))) return UCN_ERR_SECURITY;
+    return UCN_OK;
+}
+
+static ucn_result_t publish_advertise(ucn_i_native_capability_t *c, uint64_t now)
+{
+    ucn_result_t r;
+    ucn_i_capability_owner_t *owner = c->config.capability_owner;
+    uint64_t received = c->advertise_received_us;
+    /* A delayed publication must not create a new lease origin. */
+    if (now - received >= owner->discovery_lease_us ||
+        now - received >= owner->capability_lease_us) return UCN_ERR_TIMEOUT;
+    if (c->config.has_predecessor)
+        r = ucn_i_capability_replace_session(owner, &c->config.predecessor,
+            &c->peer, &c->cached.record, received, &c->reference);
+    else
+        r = ucn_i_capability_advertise_ingest(owner, &c->peer, &c->cached.record, received, &c->reference);
+    if (r != UCN_OK) return r;
+    c->remote_record = c->cached.record;
+    memcpy(c->remote_digest, c->cached.digest, sizeof(c->remote_digest));
+    if (c->config.device) {
+        r = ucn_i_profile_select_build(&c->config.local_record, c->local_digest,
+            &c->remote_record, c->remote_digest, &c->config.requirements, &c->profile);
+        if (r == UCN_OK) r = ucn_i_profile_select_encode(&c->profile, c->body);
+        if (r != UCN_OK) return r;
+        c->tx_opcode = UCN_I_OPCODE_CAPABILITY_SELECT; c->tx_body_bytes = UCN_I_PROFILE_SELECT_BYTES;
+    } else {
+        r = ucn_i_capability_record_encode(&c->config.local_record, c->body);
+        if (r != UCN_OK) return r;
+        c->tx_opcode = UCN_I_OPCODE_CAPABILITY_ADVERTISE; c->tx_body_bytes = UCN_I_CAPABILITY_RECORD_BYTES;
+    }
+    c->pending_control = 1U;
+    return UCN_OK;
+}
+
+static void discard_advertise(ucn_i_native_capability_t *c)
+{
+    c->advertise_received_us = 0U; c->advertise_retry_us = 0U;
+    c->cached_request_opcode = 0U; c->cached_reply_opcode = 0U; c->fragment_origin_bitmap = 0U;
+}
+
+static ucn_result_t authorize_inbound(ucn_i_native_capability_t *c, uint16_t opcode)
+{
+    ucn_result_t r;
+    memset(&c->control_access, 0, sizeof(c->control_access));
+    c->control_access.session = c->config.session; c->control_access.protocol_opcode = opcode;
+    c->control_access.direction = UCN_I_SECURITY_ACCESS_INBOUND;
+    memcpy(c->control_access.context_fingerprint, c->config.candidate.origin_fingerprint, 16U);
+    r = ucn_i_security_control_authorize(c->config.security, &c->control_access, &c->facts);
+    if (r != UCN_OK) return r;
+    memcpy(c->control_access.context_fingerprint, c->config.candidate.hop_fingerprint, 16U);
+    r = ucn_i_security_control_authorize(c->config.security, &c->control_access, &c->facts);
+    memcpy(c->control_access.context_fingerprint, c->config.candidate.origin_fingerprint, 16U);
+    return r;
+}
+
+static ucn_result_t progress_advertise(ucn_i_native_capability_t *c, uint64_t now, bool retry)
+{
+    ucn_result_t r = UCN_OK;
+    if (retry) {
+        if (now < c->advertise_retry_us) return UCN_OK;
+        if (c->fragment_origin_bitmap != 0U)
+            r = authorize_inbound(c, UCN_I_OPCODE_CAPABILITY_FRAGMENT);
+        if (r == UCN_OK) r = authorize_inbound(c, UCN_I_OPCODE_CAPABILITY_ADVERTISE);
+    }
+    if (r == UCN_OK) r = publish_advertise(c, now);
+    if (r == UCN_ERR_STATE || r == UCN_ERR_NO_SPACE) {
+        c->advertise_retry_us = UINT64_MAX - now < c->config.retry_interval_us ?
+            UINT64_MAX : now + c->config.retry_interval_us;
+        return UCN_OK;
+    }
+    if (r != UCN_OK) {
+        discard_advertise(c);
+        return r;
+    }
+    c->advertise_received_us = 0U; c->advertise_retry_us = 0U;
+    c->cached_reply_opcode = c->tx_opcode;
+    return UCN_OK;
+}
+
+static ucn_result_t validate_ack(ucn_i_native_capability_t *c, const uint8_t *body)
+{
+    ucn_result_t r = ucn_i_profile_ack_decode(body, &c->ack);
+    return r == UCN_OK ? ucn_i_profile_ack_verify_exact(&c->ack, &c->profile, c->select_digest) : r;
+}
+
+static void finish_ack(ucn_i_native_capability_t *c)
+{
+    c->cached_reply_opcode = 0U; c->selected_ready = 1U; c->phase = 4U;
+}
+
+static ucn_result_t accept_single_reply(ucn_i_native_capability_t *c,
+    const ucn_i_adapter_rx_view_t *rx, uint16_t opcode, uint64_t now)
+{
+    bool ack = opcode == UCN_I_OPCODE_CAPABILITY_ACK;
+    ucn_result_t r = UCN_ERR_SECURITY;
+    if (!c->rx_bitmap && c->authenticated.transaction_id > c->rx_highest_end &&
+        c->rx_body_bytes == (ack ? UCN_I_PROFILE_ACK_BYTES : UCN_I_CAPABILITY_RECORD_BYTES))
+        r = ack ? validate_ack(c, c->plaintext) : validate_advertise(c, c->plaintext);
+    if (r != UCN_OK) {
+        (void)ucn_i_security_replay_abort(c->config.security, &c->authenticated.replay);
+        return r;
+    }
+    r = ucn_i_security_control_replay_complete(c->config.security, &c->authenticated.replay, &c->facts);
+    if (r == UCN_OK) r = ucn_i_security_control_replay_commit(c->config.security, &c->authenticated.replay, &c->facts);
+    if (r != UCN_OK) return r;
+    c->rx_highest_end = c->authenticated.transaction_id;
+    if (ack) {
+        remember_request(c, rx, opcode, 0U);
+        finish_ack(c);
+        return UCN_OK;
+    }
+    remember_request(c, rx, opcode, 0U);
+    c->advertise_received_us = now;
+    return progress_advertise(c, now, false);
+}
+
 ucn_result_t ucn_i_native_capability_receive_claimed(ucn_i_native_capability_t *c,
     const ucn_i_adapter_rx_view_t *rx, uint64_t now)
 {
@@ -370,25 +501,19 @@ ucn_result_t ucn_i_native_capability_receive_claimed(ucn_i_native_capability_t *
     if (r != UCN_OK) return r;
     r = duplicate_request(c, rx, frame->opcode);
     if (r != UCN_ERR_NOT_FOUND) return r;
-    if (c->tx_ready || c->tx_live || c->pending_control) return UCN_ERR_STATE;
+    if (c->tx_ready || c->tx_live || c->pending_control || c->advertise_received_us) return UCN_ERR_STATE;
     if (!((!c->config.device && c->phase == 0U && frame->opcode == UCN_I_OPCODE_NEIGHBOR_HELLO) ||
           (c->config.device && c->phase == 1U && frame->opcode == UCN_I_OPCODE_CAPABILITY_QUERY) ||
+          (c->phase == 2U && frame->opcode == UCN_I_OPCODE_CAPABILITY_ADVERTISE) ||
+          (c->config.device && c->phase == 3U && frame->opcode == UCN_I_OPCODE_CAPABILITY_ACK) ||
           (((c->phase == 2U) || (c->config.device && c->phase == 3U)) && frame->opcode == UCN_I_OPCODE_CAPABILITY_FRAGMENT) ||
           (c->phase == 4U && frame->opcode == UCN_I_OPCODE_CAPABILITY_REVOKE) ||
           (c->phase == 4U && (frame->opcode == UCN_I_OPCODE_NEIGHBOR_KEEPALIVE ||
            frame->opcode == UCN_I_OPCODE_CAPABILITY_ADVERTISE || frame->opcode == UCN_I_OPCODE_CAPABILITY_FRAGMENT)) ||
           (!c->config.device && c->phase == 2U && frame->opcode == UCN_I_OPCODE_CAPABILITY_SELECT)))
         return UCN_ERR_UNSUPPORTED;
-    memset(&c->control_access, 0, sizeof(c->control_access));
-    c->control_access.session = c->config.session; c->control_access.protocol_opcode = frame->opcode;
-    c->control_access.direction = UCN_I_SECURITY_ACCESS_INBOUND;
-    memcpy(c->control_access.context_fingerprint, c->config.candidate.origin_fingerprint, 16U);
-    r = ucn_i_security_control_authorize(c->config.security, &c->control_access, &c->facts);
+    r = authorize_inbound(c, frame->opcode);
     if (r != UCN_OK) return r;
-    memcpy(c->control_access.context_fingerprint, c->config.candidate.hop_fingerprint, 16U);
-    r = ucn_i_security_control_authorize(c->config.security, &c->control_access, &c->facts);
-    if (r != UCN_OK) return r;
-    memcpy(c->control_access.context_fingerprint, c->config.candidate.origin_fingerprint, 16U);
     r = ucn_i_security_c0_open(c->config.security, &c->control_access, &c->facts,
         rx->frame, rx->frame_bytes, &c->packet_work,
         c->plaintext, sizeof(c->plaintext), &c->rx_body_bytes, &c->authenticated);
@@ -397,7 +522,8 @@ ucn_result_t ucn_i_native_capability_receive_claimed(ucn_i_native_capability_t *
         c->authenticated.traffic_class != UCN_TRAFFIC_Q2 ||
         c->authenticated.delivery_guarantee != UCN_DELIVERY_BEST_EFFORT ||
         (frame->opcode != UCN_I_OPCODE_CAPABILITY_FRAGMENT &&
-         c->authenticated.interaction_role != ((frame->opcode == UCN_I_OPCODE_CAPABILITY_QUERY ||
+         c->authenticated.interaction_role != (frame->opcode == UCN_I_OPCODE_CAPABILITY_ACK ?
+         UCN_INTERACTION_RESULT : (frame->opcode == UCN_I_OPCODE_CAPABILITY_QUERY ||
          frame->opcode == UCN_I_OPCODE_CAPABILITY_SELECT) ? UCN_INTERACTION_REQUEST : UCN_INTERACTION_ONE_WAY)) ||
         c->authenticated.payload_kind != UCN_I_PAYLOAD_CONTROL || c->authenticated.hop_limit != 1U) {
         (void)ucn_i_security_replay_abort(c->config.security, &c->authenticated.replay);
@@ -460,6 +586,8 @@ ucn_result_t ucn_i_native_capability_receive_claimed(ucn_i_native_capability_t *
         c->tx_opcode = UCN_I_OPCODE_CAPABILITY_ACK; c->tx_body_bytes = UCN_I_PROFILE_ACK_BYTES;
         c->pending_control = 1U; c->phase = 3U; return UCN_OK;
     }
+    if (frame->opcode == UCN_I_OPCODE_CAPABILITY_ADVERTISE || frame->opcode == UCN_I_OPCODE_CAPABILITY_ACK)
+        return accept_single_reply(c, rx, frame->opcode, now);
     if (frame->opcode == UCN_I_OPCODE_CAPABILITY_FRAGMENT) {
         uint64_t base;
         size_t offset;
@@ -494,41 +622,17 @@ ucn_result_t ucn_i_native_capability_receive_claimed(ucn_i_native_capability_t *
         memcpy(c->rx_body + offset, c->fragment.chunk, c->fragment.chunk_bytes);
         c->rx_bitmap |= (uint8_t)(1U << c->fragment.index);
         if (c->rx_bitmap != 3U) return UCN_OK;
+        c->rx_bitmap = 0U;
         if (c->fragment.opcode == UCN_I_OPCODE_CAPABILITY_ACK) {
-            r = ucn_i_profile_ack_decode(c->rx_body, &c->ack);
-            if (r == UCN_OK) r = ucn_i_profile_ack_verify_exact(&c->ack, &c->profile, c->select_digest);
-            if (r != UCN_OK) { c->rx_bitmap = 0U; return r; }
-            c->rx_highest_end = base + 1U; c->rx_bitmap = 0U;
-            c->cached_reply_opcode = 0U; c->selected_ready = 1U; c->phase = 4U; return UCN_OK;
+            r = validate_ack(c, c->rx_body);
+            if (r != UCN_OK) return r;
+            c->rx_highest_end = base + 1U; finish_ack(c); return UCN_OK;
         }
-        r = ucn_i_capability_record_decode(c->rx_body, &c->remote_record);
-        if (r == UCN_OK) r = ucn_i_capability_digest(&c->remote_record, c->remote_digest);
-        if (r != UCN_OK || (!c->config.device &&
-            (c->remote_record.capability_generation != c->summary.capability_generation ||
-             c->remote_record.link.link_instance_generation != c->summary.link_instance_generation ||
-             memcmp(c->remote_digest, c->summary.digest, 16U) != 0))) { c->rx_bitmap = 0U; return UCN_ERR_SECURITY; }
-        if (c->config.has_predecessor)
-            r = ucn_i_capability_replace_session(c->config.capability_owner, &c->config.predecessor,
-                &c->peer, &c->remote_record, now, &c->reference);
-        else
-            r = ucn_i_capability_advertise_ingest(c->config.capability_owner, &c->peer,
-                &c->remote_record, now, &c->reference);
+        r = validate_advertise(c, c->rx_body);
         if (r != UCN_OK) return r;
-        c->rx_highest_end = base + 1U; c->rx_bitmap = 0U;
-        if (c->config.device) {
-            r = ucn_i_profile_select_build(&c->config.local_record, c->local_digest,
-                &c->remote_record, c->remote_digest, &c->config.requirements, &c->profile);
-            if (r == UCN_OK) r = ucn_i_profile_select_encode(&c->profile, c->body);
-            if (r != UCN_OK) return r;
-            c->tx_opcode = UCN_I_OPCODE_CAPABILITY_SELECT; c->tx_body_bytes = UCN_I_PROFILE_SELECT_BYTES;
-        } else {
-            r = ucn_i_capability_record_encode(&c->config.local_record, c->body);
-            if (r != UCN_OK) return r;
-            c->tx_opcode = UCN_I_OPCODE_CAPABILITY_ADVERTISE; c->tx_body_bytes = UCN_I_CAPABILITY_RECORD_BYTES;
-        }
-        c->pending_control = 1U;
-        c->cached_reply_opcode = c->tx_opcode;
-        return UCN_OK;
+        c->rx_highest_end = base + 1U;
+        c->advertise_received_us = now;
+        return progress_advertise(c, now, false);
 reject_fragment:
         (void)ucn_i_security_replay_abort(c->config.security, &c->authenticated.replay);
         return UCN_ERR_SECURITY;
@@ -588,7 +692,10 @@ reject_fragment:
 ucn_result_t ucn_i_native_capability_drive_one(ucn_i_native_capability_t *c, uint64_t now)
 {
     ucn_result_t r = current(c, now);
+    if ((r == UCN_ERR_TIMEOUT || r == UCN_ERR_SECURITY || r == UCN_ERR_ACCESS ||
+         r == UCN_ERR_REPLAY || r == UCN_ERR_NOT_FOUND) && c->advertise_received_us) discard_advertise(c);
     if (r != UCN_OK) return r;
+    if (c->advertise_received_us) return progress_advertise(c, now, true);
     if (c->tx_live) return UCN_OK;
     if (c->tx_ready) {
         if (c->attempts >= c->config.max_attempts) return UCN_ERR_EXHAUSTED;
@@ -670,7 +777,8 @@ ucn_result_t ucn_i_native_capability_stop(ucn_i_native_capability_t *c, uint64_t
     r = ucn_i_callback_gate_view(c->config.callback_gate, &busy, &claim);
     if (r != UCN_OK || busy) return UCN_ERR_STATE;
     c->now_us = now; c->stopped = 1U; c->selected_ready = 0U;
-    c->rx_bitmap = 0U; c->tx_ready = 0U;
+    discard_advertise(c);
+    c->rx_bitmap = 0U; c->tx_ready = 0U; c->pending_control = 0U;
     return UCN_OK;
 }
 
@@ -681,6 +789,7 @@ ucn_result_t ucn_i_native_capability_quiescent(ucn_i_native_capability_t *c, boo
         !output_disjoint(c, out, sizeof(*out))) return UCN_ERR_ARGUMENT;
     r = ucn_i_callback_gate_view(c->config.callback_gate, &busy, &claim);
     if (r != UCN_OK || busy) return UCN_ERR_STATE;
-    *out = c->stopped && !c->tx_live && !c->tx_ready && !c->rx_bitmap;
+    *out = c->stopped && !c->tx_live && !c->tx_ready && !c->rx_bitmap &&
+        !c->advertise_received_us && !c->pending_control;
     return UCN_OK;
 }

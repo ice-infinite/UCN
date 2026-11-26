@@ -143,6 +143,11 @@ ucn_result_t ucn_i_native_join_session_current(ucn_i_native_join_t *, uint64_t,
  * The returned candidate/session fields are NOT an ACTIVE Session proof. */
 ucn_result_t ucn_i_native_join_bindings_current(ucn_i_native_join_t *, uint64_t,
     ucn_i_native_join_current_t *);
+/* A successor may borrow the original durable Identity proofs only on the
+ * same Adapter slot and locator with the exact, still-live physical generation.
+ * This does not change the JOIN transcript or reopen any Session. */
+ucn_result_t ucn_i_native_join_bindings_on_link(ucn_i_native_join_t *, uint16_t link_slot,
+    uint32_t physical_peer, uint32_t link_generation, uint64_t, ucn_i_native_join_current_t *);
 /* Once-only ownership transfer after current parents and actual holders drain.
  * Success disables every old network/stop entry, not the shared Adapter RX. */
 ucn_result_t ucn_i_native_join_handoff(ucn_i_native_join_t *, uint64_t,

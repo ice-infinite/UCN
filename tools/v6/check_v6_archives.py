@@ -40,6 +40,13 @@ NATIVE_BACKEND_PUBLIC = {
     "ucn_native_backend_lifecycle_range", "ucn_native_backend_peer_quiescent",
     "ucn_native_backend_retire_peer",
 }
+# Not installed: the sole routed Coordinator may ask the facade about its own
+# configured Services; the facade never calls an Identity/Security/Route Owner.
+NATIVE_BACKEND_PRIVATE = {
+    "ucn_native_backend_command_order",
+    "ucn_native_backend_running", "ucn_native_backend_retire_service",
+    "ucn_native_backend_service_quiescent", "ucn_native_backend_retired_service_requirements",
+}
 NATIVE_LEAF_PREFIXES = {
     name: "ucn_i_native_" + leaf + "_"
     for leaf in ("join", "capability", "reauth")
@@ -48,7 +55,9 @@ NATIVE_LEAF_PREFIXES = {
 NATIVE_PRIVATE_PREFIXES = tuple(NATIVE_LEAF_PREFIXES.values()) + (
     "ucn_i_native_dynamic_", "ucn_i_native_route_control_",
     "ucn_i_native_routed_", "ucn_i_native_session_",
+    "ucn_product_boot_",
 )
+NATIVE_PRODUCT_BOOT = {"libucn_native_product_boot.a", "ucn_native_product_boot.lib"}
 
 
 def main() -> int:
@@ -99,6 +108,7 @@ def main() -> int:
         is_native_session = archive.name in ("libucn_native_session.a", "ucn_native_session.lib")
         is_native_routed = archive.name in ("libucn_native_routed.a", "ucn_native_routed.lib")
         native_leaf = NATIVE_LEAF_PREFIXES.get(archive.name)
+        is_native_product_boot = archive.name in NATIVE_PRODUCT_BOOT
         is_v6_module = (archive.name.startswith("libucn_v6_") or
                         archive.name.startswith("ucn_v6_"))
         is_simplified_common = archive.name in (
@@ -140,7 +150,7 @@ def main() -> int:
             "libucn_v6s_composition.a", "ucn_v6s_composition.lib")
         is_simplified_composition = archive.name in (
             "libucn_v6s_composition.a", "ucn_v6s_composition.lib")
-        if not (is_native or is_native_session or is_native_routed or native_leaf or is_v6_module or is_simplified_common or is_simplified_kernel
+        if not (is_native or is_native_session or is_native_routed or native_leaf or is_native_product_boot or is_v6_module or is_simplified_common or is_simplified_kernel
                 or is_simplified_persistence or is_simplified_scaffold
                 or is_simplified_private_module):
             errors.append(f"legacy archive name: {archive.name}")
@@ -168,11 +178,13 @@ def main() -> int:
             if match:
                 symbol = match.group(1)
                 if is_native:
-                    allowed = symbol in NATIVE_PUBLIC | NATIVE_BACKEND_PUBLIC
+                    allowed = symbol in NATIVE_PUBLIC | NATIVE_BACKEND_PUBLIC | NATIVE_BACKEND_PRIVATE
                 elif is_native_session:
                     allowed = symbol == "ucn_i_native_session_init"
                 elif native_leaf:
                     allowed = symbol.startswith(native_leaf)
+                elif is_native_product_boot:
+                    allowed = symbol == "ucn_product_boot_join"
                 elif is_native_routed:
                     allowed = (symbol in {"ucn_i_native_routed_init", "ucn_i_native_routed_fence_session",
                                           "ucn_i_native_routed_session_drained"} or
@@ -238,7 +250,7 @@ def main() -> int:
                 if is_native:
                     allowed = symbol in SIMPLIFIED_PUBLIC
                 elif is_native_routed:
-                    allowed = symbol.startswith("ucn_i_") or symbol in NATIVE_BACKEND_PUBLIC
+                    allowed = symbol.startswith("ucn_i_") or symbol in NATIVE_BACKEND_PUBLIC | NATIVE_BACKEND_PRIVATE
                 elif is_v6_module:
                     allowed = symbol.startswith("ucn_v6_")
                 elif is_simplified_persistence:

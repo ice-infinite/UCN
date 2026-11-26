@@ -79,6 +79,7 @@ typedef struct native_join_fixture {
 ucn_result_t native_join_fixture_foundation_init(native_join_fixture_t *f);
 ucn_result_t native_join_fixture_init(native_join_fixture_t *f, bool device);
 ucn_result_t native_join_fixture_init_with_mtu(native_join_fixture_t *f, bool device, uint16_t mtu);
+ucn_result_t native_join_fixture_init_initial(native_join_fixture_t *f, bool device, uint16_t mtu);
 ucn_result_t native_join_fixture_provision_authority_binding(native_join_fixture_t *f);
 ucn_result_t native_join_fixture_sign_event(void *context, ucn_i_admission_event_t event,
     const ucn_i_admission_transcript_t *previous, ucn_i_admission_transcript_t *next,

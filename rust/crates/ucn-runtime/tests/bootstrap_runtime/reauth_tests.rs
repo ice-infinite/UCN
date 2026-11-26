@@ -5,12 +5,20 @@
     clippy::too_many_arguments
 )] // Host-only full real-proof fixture.
 use super::*;
-struct Signer {
+pub(super) struct Signer {
     fail: bool,
     calls: usize,
     signed: usize,
 }
 impl Signer {
+    #[cfg(feature = "native-routed")]
+    pub(super) const fn new() -> Self {
+        Self {
+            fail: false,
+            calls: 0,
+            signed: 0,
+        }
+    }
     fn sign(principal: [u8; 16], message: &[u8]) -> [u8; 32] {
         Crypto::mac(
             KeySelector {

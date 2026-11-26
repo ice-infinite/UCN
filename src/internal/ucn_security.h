@@ -694,6 +694,13 @@ ucn_result_t ucn_i_security_peer_is_fenced(ucn_i_security_owner_t *owner,
 ucn_result_t ucn_i_security_bind_session_acl(ucn_i_security_owner_t *owner,
     ucn_i_security_handle_t session, const ucn_i_security_acl_rule_t *rules,
     uint16_t count);
+/* Native Dynamic Coordinator only, after a denied Service preflight for its
+ * exact staged successor. Under the Owner lock, publish only a separate,
+ * append-only borrowed data ACL snapshot for that Service. No reactivation,
+ * inheritance from the predecessor, or change to Session facts. */
+ucn_result_t ucn_i_security_repair_staged_session_acl(ucn_i_security_owner_t *owner,
+    const ucn_i_security_handle_t *predecessor, const ucn_i_security_handle_t *successor,
+    const ucn_i_security_acl_rule_t *rules, uint16_t count, uint16_t service, uint64_t now);
 /* Locked range-only preflight for Coordinator output. Protect every occupied
  * Session's borrowed ACL, including pending/fenced successors after handoff,
  * plus default ACL/domain tables and Owner storage. No internal pointer escapes.

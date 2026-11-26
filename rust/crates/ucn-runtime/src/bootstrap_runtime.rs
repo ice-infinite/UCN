@@ -69,26 +69,42 @@ struct Io<'a, const B: usize> {
     raw_length: usize,
     tx: Option<Tx>,
 }
+
+pub(crate) const fn bootstrap_frame_min(width: AddressWidth) -> usize {
+    25 + 2 * width.bytes() + 98
+}
+
+impl BootstrapConfig<'_> {
+    pub(crate) fn validate<const L: usize, const T: usize, const R: usize, const B: usize>(
+        self,
+        adapter: &AdapterOwner<'_, L, T, R, B>,
+        now: u64,
+    ) -> Result<()> {
+        if self.owner == 0
+            || self.gate.is_active()
+            || now == 0
+            || self.lifetime_us == 0
+            || self.lifetime_us > i64::MAX as u64
+            || self.retry_us == 0
+            || self.retry_us > self.lifetime_us
+            || self.max_attempts == 0
+            || B > 512
+            || adapter.link_mtu(self.link)? < bootstrap_frame_min(self.width)
+            || B < bootstrap_frame_min(self.width)
+        {
+            return Err(Error::Config);
+        }
+        Ok(())
+    }
+}
+
 impl<'a, const B: usize> Io<'a, B> {
     fn new<const L: usize, const T: usize, const R: usize>(
         config: BootstrapConfig<'a>,
         adapter: &AdapterOwner<'_, L, T, R, B>,
         now: u64,
     ) -> Result<Self> {
-        if config.owner == 0
-            || config.gate.is_active()
-            || now == 0
-            || config.lifetime_us == 0
-            || config.lifetime_us > i64::MAX as u64
-            || config.retry_us == 0
-            || config.retry_us > config.lifetime_us
-            || config.max_attempts == 0
-            || B > 512
-            || adapter.link_mtu(config.link)? < 25 + 2 * config.width.bytes() + 98
-            || B < 25 + 2 * config.width.bytes() + 98
-        {
-            return Err(Error::Config);
-        }
+        config.validate(adapter, now)?;
         Ok(Self {
             config,
             #[cfg(feature = "bootstrap-join")]
@@ -143,9 +159,21 @@ impl<'a, const B: usize> Io<'a, B> {
         adapter: &mut AdapterOwner<'_, L, T, R, B>,
         now: u64,
     ) -> Result<u32> {
+        self.claim_routed_raw(adapter, now, None)
+    }
+    fn claim_routed_raw<const L: usize, const T: usize, const R: usize>(
+        &mut self,
+        adapter: &mut AdapterOwner<'_, L, T, R, B>,
+        now: u64,
+        discriminator: Option<u32>,
+    ) -> Result<u32> {
         self.current(adapter, now)?;
         self.now = now;
-        let claim = adapter.rx_claim(&mut self.raw)?;
+        let claim = if let Some(discriminator) = discriminator {
+            adapter.rx_claim_from(&mut self.raw, self.config.link, discriminator)?
+        } else {
+            adapter.rx_claim(&mut self.raw)?
+        };
         let result = if claim.link != self.config.link
             || claim.meta.timestamp_us == 0
             || claim.meta.timestamp_us > now
@@ -245,6 +273,23 @@ impl<'a, const B: usize> Io<'a, B> {
         driver: &mut impl TxDriver,
         now: u64,
     ) -> Result<()> {
+        self.retire_tx(adapter, driver, now)?;
+        if self.stopped {
+            match adapter.rx_claim(&mut self.raw) {
+                Ok(c) => adapter.rx_retire(c.token)?,
+                Err(Error::NotFound) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    fn retire_tx<const L: usize, const T: usize, const R: usize>(
+        &mut self,
+        adapter: &mut AdapterOwner<'_, L, T, R, B>,
+        driver: &mut impl TxDriver,
+        now: u64,
+    ) -> Result<()> {
         if self.config.gate.is_active()
             || now == 0
             || now < self.now
@@ -284,13 +329,6 @@ impl<'a, const B: usize> Io<'a, B> {
             }
             if (self.stopped || self.failed || now >= t.deadline) && t.token.is_none() {
                 self.tx = None;
-            }
-        }
-        if self.stopped {
-            match adapter.rx_claim(&mut self.raw) {
-                Ok(c) => adapter.rx_retire(c.token)?,
-                Err(Error::NotFound) => {}
-                Err(e) => return Err(e),
             }
         }
         Ok(())

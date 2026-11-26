@@ -1,5 +1,6 @@
 #include "internal/ucn_native_join.h"
 #include "internal/ucn_checked.h"
+#include "internal/ucn_stack.h"
 #include <string.h>
 
 #define JOIN_MAGIC UINT32_C(0x4A4F494E)
@@ -136,13 +137,21 @@ ucn_result_t ucn_i_native_join_configure_policy(ucn_i_native_join_t *j)
         j->session_acl, j->session_acl_count);
 }
 
-ucn_result_t ucn_i_native_join_check(ucn_i_native_join_t *j, uint64_t now, bool network)
+/* Keep the Adapter snapshot temporaries out of the deeper Identity chain. */
+static UCN_I_STACK_PHASE ucn_result_t check_current_link(ucn_i_native_join_t *j, uint64_t now,
+    uint32_t expected_generation)
 {
     uint32_t generation; uint16_t mtu; bool ready;
     TRY(check_time_gate(j, now));
     TRY(ucn_i_adapter_link_snapshot(j->config.adapter, j->config.link_index,
         &generation, &mtu, &ready));
-    if (!ready || generation != j->config.link_generation) return UCN_ERR_STATE;
+    return ready && generation == expected_generation ? UCN_OK : UCN_ERR_STATE;
+}
+
+ucn_result_t ucn_i_native_join_check(ucn_i_native_join_t *j, uint64_t now, bool network)
+{
+    if (!j || j->magic != JOIN_MAGIC) return UCN_ERR_STATE;
+    TRY(check_current_link(j, now, j->config.link_generation));
     if (network && (j->stopped || j->handed_off || j->failed)) return UCN_ERR_STATE;
     if (network && now >= j->deadline_us) return UCN_ERR_TIMEOUT;
     j->now_us = now;
@@ -628,10 +637,24 @@ ucn_result_t ucn_i_native_join_session_current(ucn_i_native_join_t *j, uint64_t 
 ucn_result_t ucn_i_native_join_bindings_current(ucn_i_native_join_t *j, uint64_t now,
     ucn_i_native_join_current_t *out)
 {
+    if (!j || j->magic != JOIN_MAGIC) return UCN_ERR_ARGUMENT;
+    return ucn_i_native_join_bindings_on_link(j, j->config.link_index, j->config.physical_peer,
+        j->config.link_generation, now, out);
+}
+
+ucn_result_t ucn_i_native_join_bindings_on_link(ucn_i_native_join_t *j, uint16_t link_slot,
+    uint32_t physical_peer, uint32_t link_generation, uint64_t now, ucn_i_native_join_current_t *out)
+{
     if (j == NULL || j->magic != JOIN_MAGIC || !output_valid(j, out, sizeof(*out))) return UCN_ERR_ARGUMENT;
-    TRY(ucn_i_native_join_check(j, now, false));
+    if (link_slot != j->config.link_index || physical_peer != j->config.physical_peer ||
+        link_generation < j->config.link_generation ||
+        (link_generation != j->config.link_generation && !j->handed_off)) return UCN_ERR_STATE;
+    TRY(check_current_link(j, now, link_generation));
     if (j->stopped || !j->binding_ready) return UCN_ERR_STATE;
     TRY(ucn_i_native_join_parents(j, now, true));
+    /* A synchronous Driver event during the product Authority callback can
+     * supersede the checked Link without changing either Identity proof. */
+    TRY(check_current_link(j, now, link_generation));
     *out = j->current;
     memset(&out->session, 0, sizeof(out->session));
     memset(&out->candidate, 0, sizeof(out->candidate));

@@ -14,6 +14,8 @@ use ucn_native::{
 };
 use ucn_security::{AccessDirection, CryptoProvider, SecurityOwner, SecurityPacketWorkspace};
 use ucn_types::{BindingGeneration, Error, NodeAddress, OriginSecurity, Result, ServiceId};
+mod handoff;
+pub use handoff::*;
 
 /// Immutable product label attached to one actual Origin Endpoint registration.
 #[derive(Clone, Copy)]
@@ -46,7 +48,7 @@ pub struct NativeRoutedResources<
     /// Unique Security Owner, shared by Origin and Hop.
     pub security: &'a mut SecurityOwner<'g, S, R>,
     /// Current authenticated neighbour capabilities.
-    pub capabilities: &'a CapabilityOwner<K>,
+    pub capabilities: &'a mut CapabilityOwner<K>,
     /// Single physical ingress/retirement owner.
     pub adapter: &'a mut AdapterOwner<'i, L, T, X, B>,
     /// Product cryptographic provider.
@@ -87,10 +89,20 @@ pub struct NativeRoutedBackend<
 > {
     node: &'a mut RoutedNode<'g, P, C, Q, A, E, B, D, V, RR, SS>,
     io: NativeRoutedResources<'a, 'g, 'i, DR, CP, CB, N, S, R, K, L, T, X, B, W>,
-    endpoints: &'a [RoutedNativeEndpoint],
+    endpoints: [Option<RoutedNativeEndpoint>; E],
     local: Source,
     now: u64,
     lifecycle: Lifecycle,
+    #[cfg(feature = "peer-reauth")]
+    reauth_lane: Option<crate::RoutePeerHandle>,
+    #[cfg(feature = "peer-reauth")]
+    reauth_link: Option<(crate::RoutePeerHandle, ucn_adapter::LinkHandle)>,
+    #[cfg(feature = "peer-reauth")]
+    reauth_expiring: Option<ucn_security::SessionHandle>,
+    #[cfg(feature = "peer-reauth")]
+    native_retry: Option<&'a mut NativeRetryStorage<'g, B>>,
+    #[cfg(feature = "peer-reauth")]
+    retry_turn: bool,
 }
 impl<
     'a,
@@ -151,7 +163,7 @@ impl<
     pub fn new(
         node: &'a mut RoutedNode<'g, P, C, Q, A, E, B, D, V, RR, SS>,
         io: NativeRoutedResources<'a, 'g, 'i, DR, CP, CB, N, S, R, K, L, T, X, B, W>,
-        endpoints: &'a [RoutedNativeEndpoint],
+        endpoints: &[RoutedNativeEndpoint],
         local_label: u64,
         now: u64,
     ) -> Result<Self> {
@@ -168,7 +180,7 @@ impl<
         let backend = Self {
             node,
             io,
-            endpoints,
+            endpoints: core::array::from_fn(|i| endpoints.get(i).copied()),
             local: Source {
                 address: local.address,
                 binding: local.generation,
@@ -176,6 +188,16 @@ impl<
             },
             now,
             lifecycle: Lifecycle::Initialized,
+            #[cfg(feature = "peer-reauth")]
+            reauth_lane: None,
+            #[cfg(feature = "peer-reauth")]
+            reauth_link: None,
+            #[cfg(feature = "peer-reauth")]
+            reauth_expiring: None,
+            #[cfg(feature = "peer-reauth")]
+            native_retry: None,
+            #[cfg(feature = "peer-reauth")]
+            retry_turn: false,
         };
         for (i, item) in endpoints.iter().enumerate() {
             let view = backend.view(item.endpoint, now)?;
@@ -199,6 +221,20 @@ impl<
             }
         }
         Ok(backend)
+    }
+    /// Provision a single fixed post-cutover authenticated reply lane.
+    /// # Errors
+    /// Already installed, active storage or a Root that has already started.
+    #[cfg(feature = "peer-reauth")]
+    pub fn with_native_retry(mut self, storage: &'a mut NativeRetryStorage<'g, B>) -> Result<Self> {
+        if self.lifecycle != Lifecycle::Initialized
+            || self.native_retry.is_some()
+            || storage.active()
+        {
+            return Err(Error::State);
+        }
+        self.native_retry = Some(storage);
+        Ok(self)
     }
     fn authorized(
         &self,
@@ -224,7 +260,7 @@ impl<
         now: u64,
     ) -> Result<(RoutedNativeEndpoint, DatagramEndpointView)> {
         let mut found = None;
-        for item in self.endpoints {
+        for item in self.endpoints.iter().flatten() {
             if let Ok(v) = self.view(item.endpoint, now) {
                 if v.remote.address == address
                     && v.remote.generation == generation
@@ -260,7 +296,7 @@ impl<
             && (c.traffic_class as u8) >= (v.policy.traffic_ceiling as u8)
     }
     fn local_eligible(&self, c: &Channel, now: u64) -> bool {
-        self.endpoints.iter().any(|e| {
+        self.endpoints.iter().flatten().any(|e| {
             self.authorized(e.endpoint, AccessDirection::Outbound, now)
                 .is_ok_and(|v| Self::eligible(v, c))
         })
@@ -326,7 +362,7 @@ impl<
         if address == self.local.address {
             return Some(self.local.binding);
         }
-        self.endpoints.iter().find_map(|e| {
+        self.endpoints.iter().flatten().find_map(|e| {
             self.view(e.endpoint, self.now)
                 .ok()
                 .filter(|v| v.remote.address == address)
@@ -337,7 +373,7 @@ impl<
         if address == self.local.address {
             return Some(self.local.principal_digest);
         }
-        self.endpoints.iter().find_map(|e| {
+        self.endpoints.iter().flatten().find_map(|e| {
             self.view(e.endpoint, self.now)
                 .ok()
                 .filter(|v| v.remote.address == address)
@@ -351,7 +387,7 @@ impl<
         self.lifecycle
     }
     fn supports(&self, minimum: SecurityMinimum) -> bool {
-        self.endpoints.iter().any(|e| {
+        self.endpoints.iter().flatten().any(|e| {
             self.view(e.endpoint, self.now)
                 .is_ok_and(|v| Self::minimum(v.protection, minimum))
         })
@@ -375,13 +411,15 @@ impl<
                 .flatten()
                 .filter(|s| s.address != self.local.address)
             {
-                let (_, v) = self.find(src.address, src.binding, c.service, self.now)?;
+                let (e, _) = self.find(src.address, src.binding, c.service, self.now)?;
+                let v = self.authorized(e.endpoint, AccessDirection::Inbound, self.now)?;
                 if !Self::eligible(v, c) {
                     return Err(Error::Policy);
                 }
             }
             for dst in c.targets.iter().flatten() {
-                let (_, v) = self.find(dst.address, dst.binding, c.service, self.now)?;
+                let (e, _) = self.find(dst.address, dst.binding, c.service, self.now)?;
+                let v = self.authorized(e.endpoint, AccessDirection::Outbound, self.now)?;
                 if !Self::eligible(v, c) {
                     return Err(Error::Policy);
                 }
@@ -393,7 +431,7 @@ impl<
         if self.lifecycle != Lifecycle::Initialized || now < self.now {
             return Err(Error::State);
         }
-        for e in self.endpoints {
+        for e in self.endpoints.iter().flatten() {
             self.view(e.endpoint, now)?;
         }
         self.io.adapter.try_set_rx_enabled(true)?;
@@ -401,7 +439,15 @@ impl<
         self.lifecycle = Lifecycle::Running;
         Ok(())
     }
+    fn check_stop(&self) -> Result<()> {
+        #[cfg(feature = "peer-reauth")]
+        if self.reauth_lane.is_some() {
+            return Err(Error::State);
+        }
+        Ok(())
+    }
     fn stop(&mut self) -> Result<()> {
+        self.check_stop()?;
         self.node.stop(self.io.adapter)?;
         self.lifecycle = Lifecycle::Stopping;
         Ok(())
@@ -444,21 +490,46 @@ impl<
         if budget == 0 || now < self.now || self.lifecycle == Lifecycle::Quiescent {
             return Err(Error::State);
         }
-        self.node.step(
-            self.io.identity,
-            self.io.security,
-            self.io.capabilities,
-            self.io.adapter,
-            self.io.crypto,
-            self.io.counters,
-            self.io.driver,
-            self.io.scratch,
-            now,
-            usize::from(budget.min(64)),
-        )?;
+        #[cfg(feature = "peer-reauth")]
+        let mut retry_error = None;
+        #[cfg(feature = "peer-reauth")]
+        let budget = if self.retry_active() && (budget > 1 || self.retry_turn) {
+            self.retry_turn = false;
+            retry_error = self.step_native_retry(now).err();
+            budget - 1
+        } else {
+            self.retry_turn = true;
+            budget
+        };
+        if budget != 0 {
+            self.node.step(
+                self.io.identity,
+                self.io.security,
+                self.io.capabilities,
+                self.io.adapter,
+                self.io.crypto,
+                self.io.counters,
+                self.io.driver,
+                self.io.scratch,
+                now,
+                usize::from(budget.min(64)),
+            )?;
+        }
         self.now = now;
-        if self.lifecycle == Lifecycle::Stopping && self.node.quiescent(self.io.adapter) {
+        #[cfg(feature = "peer-reauth")]
+        let retry_idle = !self.retry_active();
+        #[cfg(not(feature = "peer-reauth"))]
+        let retry_idle = true;
+        if self.lifecycle == Lifecycle::Stopping
+            && self.node.quiescent(self.io.adapter)
+            && self.io.adapter.tx_is_quiescent()
+            && retry_idle
+        {
             self.lifecycle = Lifecycle::Quiescent;
+        }
+        #[cfg(feature = "peer-reauth")]
+        if let Some(error) = retry_error {
+            return Err(error);
         }
         Ok(())
     }
@@ -476,6 +547,7 @@ impl<
         let entry = self
             .endpoints
             .iter()
+            .flatten()
             .find(|e| e.endpoint == msg.endpoint)
             .ok_or(Error::Access)?;
         Ok(BackendMessage {

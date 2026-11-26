@@ -19,6 +19,7 @@ typedef struct ucn_i_native_reauth_config {
     uint64_t nonce, transaction; /* Responder transaction must be zero. */
     uint64_t timeout_us, session_lifetime_us, retry_interval_us;
     uint32_t policy_generation;
+    uint32_t link_generation; /* Zero selects the original JOIN generation. */
     uint16_t owner_instance, max_attempts;
     uint8_t initiator, proof_bytes;
 } ucn_i_native_reauth_config_t;
@@ -94,6 +95,11 @@ ucn_result_t ucn_i_native_reauth_bindings_current(ucn_i_native_reauth_t *, uint6
  * Capability admission proves the peer observed this successor. Transfers an
  * established ACTIVE Session without fencing it; own TX/IO must truly drain. */
 ucn_result_t ucn_i_native_reauth_handoff(ucn_i_native_reauth_t *, uint64_t, ucn_i_native_join_current_t *);
+/* Split only for the serialized Native transaction: check everything first,
+ * then publish without another lock/callback/failure after route retirement. */
+ucn_result_t ucn_i_native_reauth_handoff_ready(ucn_i_native_reauth_t *, uint64_t, ucn_i_native_join_current_t *);
+static inline void ucn_i_native_reauth_publish_handoff(ucn_i_native_reauth_t *r)
+{ r->handed_off=1U; r->tx_ready=0U; }
 ucn_result_t ucn_i_native_reauth_stop(ucn_i_native_reauth_t *, uint64_t);
 ucn_result_t ucn_i_native_reauth_quiescent(ucn_i_native_reauth_t *, bool *);
 

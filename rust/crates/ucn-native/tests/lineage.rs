@@ -2,8 +2,9 @@
 use std::cell::Cell;
 use ucn_core::{EndpointHandler, Lifecycle, SendOptions, Target};
 use ucn_native::{
-    Backend, BackendMessage, BackendScope, Channel, CommandPort, Destination, Inbox,
-    LifecycleStorage, NativeRoot, QueuePolicy, Sample, SampleHandler, SecurityMinimum, Source,
+    Backend, BackendMaintenance, BackendMessage, BackendScope, Channel, CommandPort, Destination,
+    Inbox, LifecycleStorage, NativeMaintenance, NativeRoot, QueuePolicy, Sample, SampleHandler,
+    SecurityMinimum, ServiceScope, Source,
 };
 use ucn_types::{
     AddressWidth, BindingGeneration, Error, NodeAddress, Result, ServiceId, TrafficClass,
@@ -29,6 +30,7 @@ struct Control {
     scope: Cell<BackendScope>,
     live: Cell<BackendScope>,
     sent: Cell<u32>,
+    sent_second: Cell<u32>,
     received: Cell<u64>,
     source: Cell<Source>,
 }
@@ -66,6 +68,11 @@ impl Backend for Port {
     }
     fn send(&mut self, t: Target, _: &[u8], _: SendOptions, _: u64) -> Result<()> {
         self.0.sent.set(self.0.sent.get() | (1 << t.address.get()));
+        if t.service_id == ServiceId::new(0x41)? {
+            self.0
+                .sent_second
+                .set(self.0.sent_second.get() | (1 << t.address.get()));
+        }
         Ok(())
     }
     fn step(&mut self, _: u64, _: u16) -> Result<()> {
@@ -136,9 +143,117 @@ fn control() -> &'static Control {
         scope: Cell::new(scope(3)),
         live: Cell::new(scope(3)),
         sent: Cell::new(0),
+        sent_second: Cell::new(0),
         received: Cell::new(10),
         source: Cell::new(source(1)),
     }))
+}
+
+impl BackendMaintenance<()> for Port {
+    type Output = ();
+    fn maintain<const N: usize>(
+        &mut self,
+        (): (),
+        scopes: NativeMaintenance<'_, N>,
+        _: u64,
+    ) -> Result<()> {
+        scopes.retire_peer(source(1), scope(3))?;
+        assert!(scopes.peer_quiescent(source(1), scope(3))?);
+        Ok(())
+    }
+}
+
+#[test]
+fn maintenance_requires_running_owned_lifecycle_and_retires_old_targets() {
+    let ctl = control();
+    let inbox = Box::leak(Box::new(Inbox::<4>::new()));
+    let mut root =
+        NativeRoot::new_typed(Box::leak(Box::new(Port(ctl))), inbox, 8, &[channel()]).unwrap();
+    assert_eq!(root.maintain((), 1), Err(Error::State));
+    root.enable_lifecycle(Box::leak(Box::new(LifecycleStorage::new())))
+        .unwrap();
+    let publisher = inbox.publisher(1).unwrap();
+    let handler = Box::leak(Box::new(Handler(Cell::new(0))));
+    let _subscription = inbox.subscribe(1, handler).unwrap();
+    root.start(10).unwrap();
+    root.step(11, 1).unwrap();
+    inbox.publish(publisher, &[7]).unwrap();
+    assert_eq!(root.maintain((), 10), Err(Error::State));
+    root.maintain((), 12).unwrap();
+    root.step(13, 4).unwrap();
+    assert_eq!(ctl.sent.get(), 1 << 3);
+    assert_eq!(root.dispatch(14, 4), Ok(1)); // Local only; the retired remote sample was removed.
+    root.stop().unwrap();
+    assert_eq!(root.maintain((), 14), Err(Error::State));
+}
+
+struct Batch(bool);
+impl BackendMaintenance<Batch> for Port {
+    type Output = ();
+    fn maintain<const N: usize>(
+        &mut self,
+        batch: Batch,
+        scopes: NativeMaintenance<'_, N>,
+        _: u64,
+    ) -> Result<()> {
+        let first = ServiceScope {
+            service: ServiceId::new(0x40)?,
+            source: source(1),
+            scope: scope(3),
+        };
+        let second = ServiceScope {
+            service: ServiceId::new(0x41)?,
+            source: source(1),
+            scope: BackendScope {
+                slot: 2,
+                ..scope(3)
+            },
+        };
+        let use_ = scopes.service_use(second)?.ok_or(Error::State)?;
+        assert!(use_.inbound && use_.outbound);
+        scopes.retire_services_after(&[Some(first), Some(second)], true, || {
+            if batch.0 {
+                return Err(Error::Access);
+            }
+            Ok(())
+        })
+    }
+}
+
+#[test]
+fn service_batch_does_not_cancel_any_target_when_commit_rejects() {
+    let ctl = control();
+    ctl.pending.set(false);
+    let inbox = Box::leak(Box::new(Inbox::<4>::new()));
+    let mut second = channel();
+    second.id = 2;
+    second.service = ServiceId::new(0x41).unwrap();
+    let mut root = NativeRoot::new_typed(
+        Box::leak(Box::new(Port(ctl))),
+        inbox,
+        8,
+        &[channel(), second],
+    )
+    .unwrap();
+    root.enable_lifecycle(Box::leak(Box::new(LifecycleStorage::new())))
+        .unwrap();
+    root.start(10).unwrap();
+    for ch in [1, 2] {
+        inbox.publish(inbox.publisher(ch).unwrap(), &[7]).unwrap();
+    }
+    assert_eq!(root.maintain(Batch(true), 12), Err(Error::Access));
+    root.step(13, 16).unwrap();
+    assert_eq!(ctl.sent.get(), (1 << 1) | (1 << 3));
+    assert_eq!(ctl.sent_second.get(), (1 << 1) | (1 << 3));
+    ctl.sent.set(0);
+    ctl.sent_second.set(0);
+    for ch in [1, 2] {
+        inbox.publish(inbox.publisher(ch).unwrap(), &[8]).unwrap();
+    }
+    root.maintain(Batch(false), 14).unwrap();
+    root.step(15, 16).unwrap();
+    assert_eq!(ctl.sent.get(), 1 << 3);
+    assert_eq!(ctl.sent_second.get(), 1 << 3);
 }
 
 #[test]

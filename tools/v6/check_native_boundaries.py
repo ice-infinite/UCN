@@ -28,6 +28,7 @@ def main() -> None:
     root = args.root.resolve()
     native = (root / "src/native/ucn_native.c").read_text(encoding="utf-8")
     errors = forbidden(native)
+    errors.extend(forbidden((root / "src/native/ucn_native_service.h").read_text(encoding="utf-8")))
     annotation = (root/'src/internal/ucn_stack.h').read_text(encoding='utf-8')
     annotation = re.sub(r'/\*[\s\S]*?\*/', '', annotation)
     allowed = {

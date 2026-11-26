@@ -7,8 +7,8 @@ use ucn_identity::{AuthorityEpoch, BindingHandle, BindingView, IdentityOwner};
 use ucn_owner::CallbackClaim;
 use ucn_persistence::{PersistenceHandle, PersistenceOwner, RequestState};
 use ucn_security::{
-    Binding, CryptoProvider, CurrentFacts, DurabilityBase, HandshakeCandidate, HandshakeProof,
-    PeerReauthHistory, PeerReauthProvider, PeerReauthRecord, PeerReauthSessionPlan,
+    AclRule, Binding, CryptoProvider, CurrentFacts, DurabilityBase, HandshakeCandidate,
+    HandshakeProof, PeerReauthHistory, PeerReauthProvider, PeerReauthRecord, PeerReauthSessionPlan,
     REAUTH_RECORD_BYTES, REAUTH_SIGN_DOMAIN, SecurityOwner, SessionHandle,
 };
 use ucn_types::{
@@ -70,6 +70,9 @@ pub enum PeerReauthPhase {
     PublishingAccept,
     /// Local durable Session and handshake condition hold; 本端耐久会话成立。
     Established,
+    /// Current Session was transferred without fencing it; 后继会话已移交，原控制叶不再持有。
+    #[cfg(feature = "native-routed")]
+    HandedOff,
     /// No new work; 停止新工作。
     Stopped,
 }
@@ -133,8 +136,21 @@ pub struct PeerReauthRuntime<'a, 'gate, const B: usize> {
     capability_retire_cursor: bool,
     #[cfg(feature = "capability-control")]
     peer_ready: bool,
+    #[cfg(feature = "native-routed")]
+    pub(crate) native_acl_blocked: Option<ucn_types::ServiceId>,
 }
 impl<'a, 'gate, const B: usize> PeerReauthRuntime<'a, 'gate, B> {
+    #[cfg(feature = "native-routed")]
+    pub(crate) fn matches_native_lane(
+        &self,
+        link: ucn_adapter::LinkHandle,
+        discriminator: u32,
+        parents: [BindingHandle; 2],
+    ) -> bool {
+        self.io.config.link == link
+            && self.policy.peer_discriminator == discriminator
+            && self.handles == parents
+    }
     /// Both Binding handles must be exact live Identity publications; old sessions/TX fenced/retired.
     /// 双Binding必须是实际Identity发布；旧会话及TX须先围栏、退休。
     /// # Errors
@@ -324,6 +340,8 @@ impl<'a, 'gate, const B: usize> PeerReauthRuntime<'a, 'gate, B> {
             capability_retire_cursor: false,
             #[cfg(feature = "capability-control")]
             peer_ready: false,
+            #[cfg(feature = "native-routed")]
+            native_acl_blocked: None,
         })
     }
     fn current<const L: usize, const T: usize, const X: usize>(
@@ -480,7 +498,9 @@ impl<'a, 'gate, const B: usize> PeerReauthRuntime<'a, 'gate, B> {
         now: u64,
     ) -> Result<bool> {
         self.current(a, now)?;
-        let peer = self.io.claim_raw(a, now)?;
+        let peer = self
+            .io
+            .claim_routed_raw(a, now, Some(self.policy.peer_discriminator))?;
         self.receive_staged(peer, p, now)
     }
     #[allow(clippy::too_many_lines)] // One bounded canonical decode and authenticated FSM transition.
@@ -730,6 +750,23 @@ impl<'a, 'gate, const B: usize> PeerReauthRuntime<'a, 'gate, B> {
         self.io.now = now;
         Ok(())
     }
+    /// Bind explicit product rules to the exact pending successor; never inherit predecessor ACL.
+    /// 将产品显式授权绑定到待回读的后继 Session，不继承前驱权限。
+    /// # Errors
+    /// Wrong Owner, no pending submission, invalid or already bound rules reject.
+    pub fn bind_pending_session_acl<const S: usize, const R: usize>(
+        &self,
+        security: &mut SecurityOwner<'gate, S, R>,
+        rules: &'gate [AclRule],
+    ) -> Result<()> {
+        if self.phase != PeerReauthPhase::AwaitDurability
+            || !core::ptr::eq(security.callback_gate(), self.io.config.gate)
+        {
+            return Err(Error::State);
+        }
+        let (session, _) = self.work.ok_or(Error::State)?;
+        security.bind_session_acl(session, rules)
+    }
     /// Activate only exact actual reload proof; Initiator still waits for durable Accept.
     /// 只使用实际精确回读证明激活；发起方仍须等待耐久Accept。
     /// # Errors
@@ -970,6 +1007,10 @@ impl<'a, 'gate, const B: usize> PeerReauthRuntime<'a, 'gate, B> {
         a: &mut AdapterOwner<'_, L, T, X, B>,
         s: &mut SecurityOwner<'_, S, R>,
     ) -> Result<()> {
+        #[cfg(feature = "native-routed")]
+        if self.phase == PeerReauthPhase::HandedOff {
+            return Err(Error::State);
+        }
         if !core::ptr::eq(s.callback_gate(), self.io.config.gate) {
             return Err(Error::State);
         }
@@ -1010,6 +1051,35 @@ impl<'a, 'gate, const B: usize> PeerReauthRuntime<'a, 'gate, B> {
         }
         Ok(())
     }
+    /// Release the exact fenced successor after stop and physical/durability retirement.
+    /// 停机且物理与耐久义务已退休后，释放精确的已围栏后继会话槽。
+    /// # Errors
+    /// Wrong Owner/Adapter, active callback or draining work leaves the slot unchanged.
+    pub fn retire_stopped_session<
+        const S: usize,
+        const R: usize,
+        const L: usize,
+        const T: usize,
+        const X: usize,
+    >(
+        &mut self,
+        adapter: &AdapterOwner<'_, L, T, X, B>,
+        security: &mut SecurityOwner<'gate, S, R>,
+    ) -> Result<bool> {
+        if !core::ptr::eq(security.callback_gate(), self.io.config.gate)
+            || self.io.config.gate.is_active()
+            || adapter.link_handle(usize::from(self.io.config.link.slot()))? != self.io.config.link
+            || !self.quiescent(adapter)
+        {
+            return Err(Error::State);
+        }
+        let Some((session, _)) = self.session else {
+            return Ok(false);
+        };
+        security.retire_fenced(session)?;
+        self.session = None;
+        Ok(true)
+    }
     /// Local phase only; 仅本端阶段。
     #[must_use]
     pub const fn phase(&self) -> PeerReauthPhase {
@@ -1027,6 +1097,10 @@ impl<'a, 'gate, const B: usize> PeerReauthRuntime<'a, 'gate, B> {
         &self,
         a: &AdapterOwner<'_, L, T, X, B>,
     ) -> bool {
+        #[cfg(feature = "native-routed")]
+        if self.phase == PeerReauthPhase::HandedOff {
+            return a.adapter_instance() == self.io.config.link.adapter_instance();
+        }
         let quiet =
             self.phase == PeerReauthPhase::Stopped && self.work.is_none() && self.io.quiet(a);
         #[cfg(feature = "capability-control")]

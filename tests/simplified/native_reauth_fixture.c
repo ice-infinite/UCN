@@ -43,6 +43,7 @@ static ucn_result_t verify_session(void *context,const ucn_i_security_candidate_
     native_join_fixture_t *p=f->prior; ucn_i_native_reauth_t *r=f->root;
     const ucn_i_security_binding_t *a=f->config.initiator?&c->local:&c->peer;
     const ucn_i_security_binding_t *z=f->config.initiator?&c->peer:&c->local;
+    uint32_t link_generation=f->config.link_generation?f->config.link_generation:p->config.link_generation;
     uint64_t deadline; unsigned i;
     if(!f->final_valid || n!=64U || !proof || b[1]!=2U || !r->started_us || r->started_us>r->now_us ||
        be64(b+116)>UINT64_MAX-r->started_us)return UCN_ERR_SECURITY;
@@ -59,7 +60,8 @@ static ucn_result_t verify_session(void *context,const ucn_i_security_candidate_
     if(f->peer.local_deadline_us<deadline)deadline=f->peer.local_deadline_us;
     if(p->authority.local_deadline_us<deadline)deadline=p->authority.local_deadline_us;
     if(c->expires_at_us!=deadline || c->expires_at_us<=r->now_us || c->policy_generation!=f->config.policy_generation ||
-       c->link_generation!=p->config.link_generation || c->session_generation!=be32(b+60) ||
+       c->link_generation!=link_generation || link_generation!=be32(b+(f->config.initiator?84U:88U)) ||
+       c->session_generation!=be32(b+60) ||
        c->address_width!=b[2] || c->origin_level!=1U || c->hop_profile!=UCN_I_HOP_PROFILE_H1 ||
        a->address!=be32(b+8) || a->binding_generation!=be32(b+12) || memcmp(a->principal,b+16,16U) ||
        z->address!=be32(b+32) || z->binding_generation!=be32(b+36) || memcmp(z->principal,b+40,16U) ||

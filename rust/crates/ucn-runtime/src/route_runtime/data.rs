@@ -28,6 +28,8 @@ use ucn_types::{
 use ucn_wire::CommonHeader;
 mod endpoint;
 mod neighbor;
+#[cfg(feature = "native-routed")]
+pub(crate) use neighbor::NativeLineage;
 
 const SCHEDULE: [usize; 12] = [0, 0, 0, 0, 0, 0, 1, 1, 1, 2, 2, 3];
 
@@ -135,6 +137,14 @@ struct Endpoint {
     session_generation: ucn_types::PeerSessionGeneration,
     protection: OriginSecurity,
     fenced: bool,
+    negotiated_payload_cap: Option<usize>,
+}
+impl Endpoint {
+    fn payload_limit(self) -> usize {
+        let configured = usize::from(self.policy.max_payload_bytes);
+        self.negotiated_payload_cap
+            .map_or(configured, |cap| cap.min(configured))
+    }
 }
 /// Ordinary best-effort copy request. 普通尽力而为复制请求。
 #[derive(Clone, Copy)]
@@ -300,6 +310,8 @@ pub struct RoutedNode<
     raw: [u8; B],
     prepared: [u8; B],
     pending_rx: Option<RxView>,
+    #[cfg(all(feature = "native-routed", feature = "peer-reauth"))]
+    reserved_rx_peer: Option<(LinkHandle, u32, Option<ucn_types::AddressWidth>)>,
     cursor: usize,
     prepare_cursor: usize,
     retire_cursor: usize,
@@ -361,6 +373,8 @@ impl<
             raw: [0; B],
             prepared: [0; B],
             pending_rx: None,
+            #[cfg(all(feature = "native-routed", feature = "peer-reauth"))]
+            reserved_rx_peer: None,
             cursor: 0,
             prepare_cursor: 0,
             retire_cursor: 0,
@@ -608,6 +622,7 @@ impl<
             session_generation: view.session_generation,
             protection: view.origin_security,
             fenced: false,
+            negotiated_payload_cap: None,
         })
     }
     /// Copy one best-effort `OneWay` Data request; unknown route is discovered automatically.
@@ -632,7 +647,7 @@ impl<
             || options.deadline_us > limit
             || options.traffic_class == TrafficClass::Q0
             || (options.traffic_class as u8) < (e.policy.traffic_ceiling as u8)
-            || payload.len() > usize::from(e.policy.max_payload_bytes)
+            || payload.len() > e.payload_limit()
         {
             return Err(Error::Policy);
         }
@@ -1132,7 +1147,7 @@ impl<
                     if opened.disposition != OpenDisposition::FreshAuthenticated {
                         return Err(Error::Replay);
                     }
-                    if opened.payload_bytes > usize::from(e.policy.max_payload_bytes) {
+                    if opened.payload_bytes > e.payload_limit() {
                         return Err(Error::NoSpace);
                     }
                     security.replay_preflight(&opened.replay, e.facts)?;
@@ -1246,7 +1261,24 @@ impl<
         now: u64,
     ) -> Result<()> {
         if self.pending_rx.is_none() {
-            match adapter.rx_claim(&mut self.raw) {
+            #[cfg(all(feature = "native-routed", feature = "peer-reauth"))]
+            let excluded = self.reserved_rx_peer;
+            #[cfg(all(feature = "native-routed", feature = "peer-reauth"))]
+            let claim = match excluded {
+                Some((link, locator, Some(width))) => {
+                    adapter.rx_claim_prefix(&mut self.raw, |peer, prefix| {
+                        peer != (link, locator)
+                            || !crate::capability_control::select_prefix(prefix, width)
+                    })
+                }
+                Some((link, locator, None)) => {
+                    adapter.rx_claim_except(&mut self.raw, (link, locator))
+                }
+                None => adapter.rx_claim(&mut self.raw),
+            };
+            #[cfg(not(all(feature = "native-routed", feature = "peer-reauth")))]
+            let claim = adapter.rx_claim(&mut self.raw);
+            match claim {
                 Ok(v) => self.pending_rx = Some(v),
                 Err(Error::NotFound) => return Ok(()),
                 Err(e) => return Err(e),

@@ -31,6 +31,7 @@ static ucn_result_t read_base(ucn_i_native_reauth_t *r)
 ucn_result_t ucn_i_native_reauth_load_base(ucn_i_native_reauth_t *r)
 {
     bool fenced; TRY(read_base(r)); r->previous=r->scratch.durable.decoded;
+    if(r->config.link_generation<r->previous.link_generation)return UCN_ERR_SECURITY;
     TRY(ucn_i_security_peer_is_fenced(P(r).security,&r->previous.local,&r->previous.peer,&fenced));
     if(!fenced)return UCN_ERR_STATE;
     r->base.domain_id=P(r).session_domain_id;
@@ -48,7 +49,7 @@ ucn_result_t ucn_i_native_reauth_candidate(ucn_i_native_reauth_t *r)
     uint64_t deadline=r->started_us+r->config.session_lifetime_us;
     if(r->record.canonical[1]!=2U)return UCN_ERR_STATE;
     *c=r->previous; c->session_generation=get32(b+60); c->policy_generation=r->config.policy_generation;
-    c->link_generation=P(r).link_generation;
+    c->link_generation=r->config.link_generation;
     if(r->current.authority.local_deadline_us<deadline)deadline=r->current.authority.local_deadline_us;
     if(r->current.local.local_deadline_us<deadline)deadline=r->current.local.local_deadline_us;
     if(r->current.peer.local_deadline_us<deadline)deadline=r->current.peer.local_deadline_us;
@@ -175,7 +176,7 @@ ucn_result_t ucn_i_native_reauth_finish_durability(ucn_i_native_reauth_t *r,uint
             TRY(ucn_i_persistence_proof_get(P(r).persistence,r->persistence_handle,&r->scratch.durable.proof));
             project(r);
             r->scratch.durable.facts.local=r->candidate.local; r->scratch.durable.facts.peer=r->candidate.peer;
-            r->scratch.durable.facts.link_generation=P(r).link_generation;
+            r->scratch.durable.facts.link_generation=r->config.link_generation;
             r->scratch.durable.facts.policy_generation=r->config.policy_generation; r->scratch.durable.facts.now_us=now;
             TRY(ucn_i_security_activate(P(r).security,r->session,&r->scratch.durable.projected,&r->scratch.durable.facts));
             r->active=1U;

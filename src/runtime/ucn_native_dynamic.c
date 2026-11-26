@@ -1,5 +1,8 @@
 #include "internal/ucn_native_dynamic.h"
+#include "internal/ucn_native_route_control.h"
+#include "native/ucn_native_service.h"
 #include "internal/ucn_checked.h"
+#include "internal/ucn_stack.h"
 #include <string.h>
 
 #define DYNAMIC_MAGIC UINT32_C(0x554e4459)
@@ -35,7 +38,7 @@ static bool actor_idle(ucn_i_native_dynamic_t *d, uint64_t now)
     return d && d->magic == DYNAMIC_MAGIC && d->root->lifecycle==UCN_LIFECYCLE_RUNNING &&
         now >= d->root->now && now < d->root->expires_at &&
         ucn_i_callback_gate_view(d->root->gate, &active, &d->claim) == UCN_OK && !active &&
-        ucn_native_backend_check_binding(d->native, &d->root->port) == UCN_OK;
+        ucn_native_backend_running(d->native, &d->root->port) == UCN_OK;
 }
 bool ucn_i_native_dynamic_output_safe(const ucn_i_native_dynamic_t *d, const void *out, size_t bytes)
 {
@@ -46,7 +49,9 @@ bool ucn_i_native_dynamic_output_safe(const ucn_i_native_dynamic_t *d, const voi
         const ucn_i_native_capability_t *c[2] = {d->current[i], d->pending[i]};
         unsigned j;
         if(d->reauth[i] && (ucn_i_ranges_overlap(d->reauth[i],sizeof(*d->reauth[i]),out,bytes) ||
-            ucn_i_ranges_overlap(d->reauth[i]->configuration_source,sizeof(*d->reauth[i]->configuration_source),out,bytes))) return false;
+            ucn_i_ranges_overlap(d->reauth[i]->configuration_source,sizeof(*d->reauth[i]->configuration_source),out,bytes) ||
+            ucn_i_ranges_overlap(d->reauth[i]->session_acl,
+                d->reauth[i]->session_acl_count*sizeof(*d->reauth[i]->session_acl),out,bytes))) return false;
         for (j = 0U; j < 2U; ++j) if (c[j]) {
             if(!borrowed_safe(c[j],out,bytes)) return false;
         }
@@ -68,20 +73,26 @@ static bool profile_supports(const ucn_i_native_dynamic_t *d,const ucn_i_securit
         (d->profile.e2e_suite_bits&(UINT32_C(1)<<c->origin_tx.suite_id)) &&
         (d->profile.e2e_suite_bits&(UINT32_C(1)<<c->origin_rx.suite_id));
 }
-static ucn_result_t history(ucn_i_native_dynamic_t *d,uint16_t peer,ucn_i_route_link_ref_t *out,uint16_t *physical)
+static uint16_t frame_limit(uint16_t mtu,const ucn_i_link_capability_t *link)
+{
+    if(link->link_frame_mtu<mtu) mtu=(uint16_t)link->link_frame_mtu;
+    if(link->processing_frame_mtu<mtu) mtu=(uint16_t)link->processing_frame_mtu;
+    return mtu;
+}
+static ucn_result_t history(ucn_i_native_dynamic_t *d,uint16_t peer,const ucn_i_native_capability_t *leaf,
+    ucn_i_route_link_ref_t *out,uint16_t *physical)
 {
     const ucn_i_native_neighbor_t *n=&d->root->neighbors[peer];
     uint32_t generation; uint16_t mtu; bool ready; ucn_result_t r;
     r=ucn_i_adapter_link_snapshot(d->root->adapter,n->link_slot,&generation,&mtu,&ready);
-    if(r!=UCN_OK || !ready || generation!=n->facts.link_generation) return UCN_ERR_STATE;
+    if(r!=UCN_OK || !ready || generation!=leaf->config.link_generation) return UCN_ERR_STATE;
     *physical=mtu;
     memset(out,0,sizeof(*out)); out->peer.address=n->facts.peer.address;
     out->peer.generation=n->facts.peer.binding_generation; memcpy(out->peer.principal,n->facts.peer.principal,16U);
     out->link_id=(uint16_t)(n->link_slot+1U); out->link_generation=generation;
     out->cost=1U; out->capability_bits=n->capability_bits;
-    if(d->cached.record.link.link_frame_mtu<mtu) mtu=(uint16_t)d->cached.record.link.link_frame_mtu;
-    if(d->cached.record.link.processing_frame_mtu<mtu) mtu=(uint16_t)d->cached.record.link.processing_frame_mtu;
-    out->frame_mtu=mtu; return UCN_OK;
+    out->frame_mtu=frame_limit(frame_limit(mtu,&d->cached.record.link),&leaf->config.local_record.link);
+    return d->root->control && out->frame_mtu<127U ? UCN_ERR_NO_SPACE : UCN_OK;
 }
 ucn_result_t ucn_i_native_dynamic_init(ucn_i_native_dynamic_t *d,
     ucn_i_native_routed_t *b, ucn_native_t *native,
@@ -117,7 +128,8 @@ ucn_result_t ucn_i_native_dynamic_init(ucn_i_native_dynamic_t *d,
             memset(d,0,sizeof(*d)); return UCN_ERR_UNSUPPORTED;
         }
         d->predecessor[i]=d->reference;
-        if(history(d,i,&d->peer_history[i],&d->physical_mtu[i])!=UCN_OK) { memset(d,0,sizeof(*d)); return UCN_ERR_STATE; }
+        ucn_result_t r=history(d,i,peers[i],&d->peer_history[i],&d->physical_mtu[i]);
+        if(r!=UCN_OK) { memset(d,0,sizeof(*d)); return r; }
     }
     d->magic=DYNAMIC_MAGIC; b->dynamic=d;
     return UCN_OK;
@@ -130,7 +142,8 @@ ucn_result_t ucn_i_native_dynamic_neighbor(ucn_i_native_dynamic_t *d,uint16_t pe
     r=ucn_i_adapter_link_snapshot(d->root->adapter,d->root->neighbors[peer].link_slot,&generation,&mtu,&ready);
     if(r!=UCN_OK || !ready || mtu!=d->physical_mtu[peer] || generation!=d->peer_history[peer].link_generation) return UCN_ERR_STATE;
     if(!profile_supports(d,&d->current[peer]->config.candidate)) return UCN_ERR_UNSUPPORTED;
-    return bytes<=d->cached.record.link.link_frame_mtu && bytes<=d->cached.record.link.processing_frame_mtu ? UCN_OK : UCN_ERR_NO_SPACE;
+    mtu=frame_limit(frame_limit(mtu,&d->cached.record.link),&d->current[peer]->config.local_record.link);
+    return bytes<=mtu && (!d->root->control || mtu>=127U) ? UCN_OK : UCN_ERR_NO_SPACE;
 }
 ucn_result_t ucn_i_native_dynamic_endpoint(ucn_i_native_dynamic_t *d,uint16_t endpoint,uint64_t now)
 {
@@ -141,9 +154,16 @@ ucn_result_t ucn_i_native_dynamic_endpoint(ucn_i_native_dynamic_t *d,uint16_t en
     /* Independent multi-hop Origin Session remains owned by its own endpoint. */
     return UCN_OK;
 }
-ucn_result_t ucn_i_native_dynamic_message(ucn_i_native_dynamic_t *d,uint16_t endpoint,size_t bytes,uint64_t now)
+ucn_result_t ucn_i_native_dynamic_message(ucn_i_native_dynamic_t *d,uint16_t endpoint,size_t bytes,uint64_t now,
+    const uint8_t *tx_payload)
 {
     uint16_t i; const ucn_i_native_endpoint_t *e=&d->root->endpoints[endpoint];
+    if(tx_payload && d->retired_command_order[endpoint]) {
+        uint32_t order;
+        ucn_result_t r=ucn_native_backend_command_order(d->native,tx_payload,&order);
+        if(r!=UCN_OK) return r;
+        if(order<=d->retired_command_order[endpoint]) return UCN_ERR_ACCESS;
+    }
     for(i=0U;i<d->root->neighbor_count;++i) if(d->root->neighbors[i].security==e->security &&
         same_handle(d->root->neighbors[i].session,e->session)) {
         ucn_result_t r=ucn_i_native_dynamic_neighbor(d,i,0U,now); if(r!=UCN_OK) return r;
@@ -206,17 +226,45 @@ ucn_result_t ucn_i_native_dynamic_receive(ucn_i_native_dynamic_t *d)
     c=d->pending[i]?d->pending[i]:d->current[i];
     return ucn_i_native_capability_receive_claimed(c,&b->rx,b->now);
 }
+static UCN_I_STACK_PHASE bool reopened_attach_ready(const ucn_i_native_dynamic_t *d,uint16_t peer,
+    const ucn_i_native_reauth_t *reauth)
+{
+    const ucn_i_native_neighbor_t *n=&d->root->neighbors[peer];
+    uint32_t generation; uint16_t mtu,i; bool ready,drained;
+    if(reauth->config.policy_generation!=n->facts.policy_generation) return false;
+    /* This recovery lane never migrates a sibling peer on the same slot.
+     * Require all physical holders gone again at the owning Root boundary. */
+    for(i=0U;i<d->root->neighbor_count;++i)
+        if(i!=peer && d->root->neighbors[i].link_slot==n->link_slot) return false;
+    return ucn_i_adapter_link_snapshot(d->root->adapter,n->link_slot,&generation,&mtu,&ready)==UCN_OK &&
+        ready && generation==reauth->config.link_generation && mtu==d->physical_mtu[peer] &&
+        ucn_i_adapter_obligations_drained(d->root->adapter,&drained)==UCN_OK && drained;
+}
 ucn_result_t ucn_i_native_dynamic_attach_reauth(ucn_i_native_dynamic_t *d,uint16_t peer,
     ucn_i_native_reauth_t *reauth,uint64_t now)
 {
-    bool drained=false,quiet=false; ucn_i_native_neighbor_t *n; ucn_result_t r;
+    bool drained=false,quiet=false,reopened; ucn_i_native_neighbor_t *n; ucn_result_t r;
     if(!actor_idle(d,now) || peer>=d->root->neighbor_count || !reauth || d->reauth[peer]) return UCN_ERR_STATE;
     n=&d->root->neighbors[peer];
     if(reauth->config.parents!=d->current[peer]->config.join_parents) return UCN_ERR_ARGUMENT;
+    if(reauth->config.link_generation<n->facts.link_generation || !d->root->neighbor_fenced[peer])
+        return UCN_ERR_STATE;
+    reopened=reauth->config.link_generation!=n->facts.link_generation;
     r=ucn_i_native_routed_session_drained(d->root,d->native,n->security,n->session,&drained);
     if(r!=UCN_OK || !drained || ucn_i_native_capability_quiescent(d->current[peer],&quiet)!=UCN_OK || !quiet) return UCN_ERR_STATE;
     r=ucn_i_native_reauth_bindings_current(reauth,now,&d->established); if(r!=UCN_OK) return r;
+    if(reopened && !reopened_attach_ready(d,peer,reauth)) return UCN_ERR_STATE;
     d->reauth[peer]=reauth; return UCN_OK;
+}
+static UCN_I_STACK_PHASE bool reopened_capability_same(ucn_i_native_dynamic_t *d,uint16_t peer,
+    const ucn_i_native_capability_t *next)
+{
+    /* Canonical digest excludes C padding. A new Session and ingress Link
+     * give the exchange fresh specificity without changing local policy. */
+    d->cached.record=d->current[peer]->config.local_record;
+    d->cached.record.link.link_instance_generation=next->config.link_generation;
+    return ucn_i_capability_digest(&d->cached.record,d->cached.digest)==UCN_OK &&
+        memcmp(d->cached.digest,next->local_digest,sizeof(d->cached.digest))==0;
 }
 ucn_result_t ucn_i_native_dynamic_stage(ucn_i_native_dynamic_t *d,uint16_t peer,
     ucn_i_native_capability_t *next,uint64_t now)
@@ -230,49 +278,156 @@ ucn_result_t ucn_i_native_dynamic_stage(ucn_i_native_dynamic_t *d,uint16_t peer,
         next->config.adapter!=d->root->adapter || next->config.callback_gate!=d->root->gate ||
         next->config.security!=old->security || next->config.join_parents!=d->current[peer]->config.join_parents ||
         next->config.capability_owner!=d->current[peer]->config.capability_owner ||
-        next->config.link_slot!=old->link_slot || next->config.link_generation!=old->facts.link_generation ||
+        next->config.link_slot!=old->link_slot || next->config.link_generation!=d->established.candidate.link_generation ||
         next->config.physical_peer!=old->sender_discriminator || !next->config.has_predecessor ||
         memcmp(&next->config.predecessor,&d->predecessor[peer],sizeof(d->predecessor[peer])) ||
         !same_binding(&next->config.candidate.local,&old->facts.local) ||
         !same_binding(&next->config.candidate.peer,&old->facts.peer)) return UCN_ERR_ARGUMENT;
+    if(next->config.link_generation!=old->facts.link_generation && !reopened_capability_same(d,peer,next))
+        return UCN_ERR_ARGUMENT;
     r=ucn_i_native_routed_session_drained(d->root,d->native,old->security,old->session,&drained);
     if(r!=UCN_OK || !drained || ucn_i_native_capability_quiescent(d->current[peer],&q)!=UCN_OK || !q) return UCN_ERR_STATE;
     r=ucn_i_security_session_candidate_get(old->security,next->config.session,&d->candidate);
     if(r!=UCN_OK || d->candidate.session_generation<=d->predecessor[peer].session_generation ||
         memcmp(&d->candidate,&next->config.candidate,sizeof(d->candidate))) return UCN_ERR_STATE;
+    d->acl_blocked_service[peer]=0U;
     d->pending[peer]=next; return UCN_OK;
 }
-ucn_result_t ucn_i_native_dynamic_commit(ucn_i_native_dynamic_t *d,uint16_t peer,uint64_t now)
+static ucn_result_t successor_direction(ucn_i_native_routed_t *b,
+    ucn_i_security_owner_t *security,const ucn_i_security_candidate_t *c,uint8_t direction)
+{
+    ucn_result_t r;
+    b->access.direction=direction;
+    memcpy(b->access.context_fingerprint,c->origin_fingerprint,16U);
+    r=ucn_i_security_authorize(security,&b->access,&b->current_facts);
+    if(r!=UCN_OK) return r;
+    memcpy(b->access.context_fingerprint,c->hop_fingerprint,16U);
+    return ucn_i_security_authorize(security,&b->access,&b->current_facts);
+}
+static UCN_I_STACK_PHASE ucn_result_t successor_endpoint(ucn_i_native_dynamic_t *d,const ucn_i_native_capability_t *next,
+    uint16_t slot,uint64_t now,uint16_t *acl_blocked_service)
+{
+    ucn_i_native_routed_t *b=d->root;
+    const ucn_i_native_endpoint_t *e=&b->endpoints[slot];
+    const ucn_i_security_candidate_t *c=&d->candidate;
+    ucn_native_backend_service_requirements_t req;
+    ucn_native_scope_t scope={0};
+    ucn_result_t r;
+    if(!b->endpoint_fenced[slot] || !b->endpoint_generation[slot]) return UCN_ERR_STATE;
+    if(b->endpoint_generation[slot]==UINT32_MAX) return UCN_ERR_EXHAUSTED;
+    scope.instance=b->instance; scope.slot=(uint16_t)(slot+1U); scope.generation=b->endpoint_generation[slot];
+    r=ucn_native_backend_retired_service_requirements(d->native,e->service,e->source,scope,&req);
+    if(r!=UCN_OK) return r;
+    if(c->origin_level+1U<e->minimum || c->origin_level+1U<req.minimum) return UCN_ERR_SECURITY;
+    if(req.payload_bytes) {
+        size_t bytes=9U+2U*b->width+32U+req.payload_bytes;
+        if(d->profile.max_message_class>UCN_I_MESSAGE_T8K || req.payload_bytes>(32U<<d->profile.max_message_class) ||
+            bytes>d->retired_peer.frame_mtu) return UCN_ERR_NO_SPACE;
+    }
+    b->current_facts=e->facts; b->current_facts.now_us=now; b->current_facts.policy_generation=c->policy_generation;
+    b->current_facts.link_generation=c->link_generation;
+    r=ucn_i_security_c1_context_check(e->security,&next->config.session,&b->current_facts,c->origin_fingerprint,c->hop_fingerprint);
+    if(r!=UCN_OK) return r;
+    memset(&b->access,0,sizeof(b->access)); b->access.session=next->config.session; b->access.service_id=e->service;
+    if(req.inbound || !req.outbound) {
+        r=successor_direction(b,e->security,c,UCN_I_SECURITY_ACCESS_INBOUND);
+        /* No associated channel: at least one complete direction is required. */
+        if(!req.inbound && !req.outbound && r==UCN_ERR_ACCESS)
+            r=successor_direction(b,e->security,c,UCN_I_SECURITY_ACCESS_OUTBOUND);
+        if(r!=UCN_OK) {
+            if(r==UCN_ERR_ACCESS) *acl_blocked_service=e->service;
+            return r;
+        }
+    }
+    if(!req.outbound) return UCN_OK;
+    r=successor_direction(b,e->security,c,UCN_I_SECURITY_ACCESS_OUTBOUND);
+    if(r==UCN_ERR_ACCESS) *acl_blocked_service=e->service;
+    return r;
+}
+static UCN_I_STACK_PHASE ucn_result_t successor_ready(ucn_i_native_dynamic_t *d,uint16_t peer,uint64_t now)
 {
     ucn_i_native_routed_t *b; ucn_i_native_neighbor_t *old; ucn_i_native_capability_t *next;
-    uint16_t i,retired,physical; bool drained=false; ucn_result_t r;
-    if(!actor_idle(d,now) || peer>=d->root->neighbor_count || !(next=d->pending[peer])) return UCN_ERR_STATE;
+    uint16_t physical; bool drained=false; ucn_result_t r;
+    if(peer>=d->root->neighbor_count || !d->root->neighbor_fenced[peer] ||
+        !(next=d->pending[peer]) || !d->reauth[peer]) return UCN_ERR_STATE;
     b=d->root; old=&b->neighbors[peer];
     r=ucn_i_native_routed_session_drained(b,d->native,old->security,old->session,&drained);
     if(r!=UCN_OK || !drained) return UCN_ERR_STATE;
     r=ucn_i_native_capability_selected(next,now,&d->reference,&d->cached,&d->profile);
     if(r!=UCN_OK) return r;
     if(!profile_supports(d,&next->config.candidate)) return UCN_ERR_UNSUPPORTED;
-    r=ucn_i_security_session_candidate_get(old->security,next->config.session,&d->candidate);
+    r=ucn_i_native_reauth_handoff_ready(d->reauth[peer],now,&d->established);
     if(r!=UCN_OK) return r;
-    for(i=0U;i<b->endpoint_count;++i)
-        if(b->endpoints[i].security==old->security && same_handle(b->endpoints[i].session,old->session) &&
-            b->endpoint_generation[i]==UINT32_MAX) return UCN_ERR_EXHAUSTED;
-    r=history(d,peer,&d->retired_peer,&physical); if(r!=UCN_OK || physical!=d->physical_mtu[peer]) return UCN_ERR_STATE;
+    if(!same_handle(d->established.session,next->config.session) ||
+        memcmp(&d->established.candidate,&next->config.candidate,sizeof(d->candidate))) return UCN_ERR_STATE;
+    d->candidate=d->established.candidate;
+    r=history(d,peer,next,&d->retired_peer,&physical); if(r!=UCN_OK) return r;
+    return physical==d->physical_mtu[peer] ? UCN_OK : UCN_ERR_STATE;
+}
+ucn_result_t ucn_i_native_dynamic_repair_acl(ucn_i_native_dynamic_t *d,uint16_t peer,
+    const ucn_i_security_acl_rule_t *rules,uint16_t count,uint64_t now)
+{
+    ucn_i_native_routed_t *b; const ucn_i_native_neighbor_t *old;
+    ucn_result_t r;
+    size_t bytes=count*sizeof(*rules);
+    if(!actor_idle(d,now) || peer>=d->root->neighbor_count ||
+        !d->acl_blocked_service[peer]) return UCN_ERR_STATE;
+    b=d->root; old=&b->neighbors[peer];
+    if(!rules || !count || count>UCN_I_SECURITY_SESSION_ACL_MAX ||
+        ucn_i_ranges_overlap(b,sizeof(*b),rules,bytes) ||
+        ucn_i_ranges_overlap(b->adapter,sizeof(*b->adapter),rules,bytes) ||
+        ucn_i_ranges_overlap(b->routes,sizeof(*b->routes),rules,bytes) ||
+        ucn_i_ranges_overlap(b->gate,sizeof(*b->gate),rules,bytes) ||
+        ucn_i_ranges_overlap(b->control,sizeof(*b->control),rules,bytes) ||
+        ucn_i_ranges_overlap(d->native,UCN_NATIVE_STORAGE_BYTES,rules,bytes) ||
+        !ucn_i_native_dynamic_output_safe(d,rules,bytes)) return UCN_ERR_ARGUMENT;
+    r=successor_ready(d,peer,now); if(r!=UCN_OK) return r;
+    r=ucn_i_security_repair_staged_session_acl(old->security,&old->session,&d->established.session,
+        rules,count,d->acl_blocked_service[peer],now);
+    if(r==UCN_OK) {
+        /* The serialized leaf's output-range checks must protect the same
+         * snapshot now borrowed by Security, including after handoff. */
+        d->reauth[peer]->session_acl=rules;
+        d->reauth[peer]->session_acl_count=count;
+        d->acl_blocked_service[peer]=0U;
+    }
+    return r;
+}
+ucn_result_t ucn_i_native_dynamic_commit(ucn_i_native_dynamic_t *d,uint16_t peer,uint64_t now)
+{
+    ucn_i_native_routed_t *b; ucn_i_native_neighbor_t *old; ucn_i_native_capability_t *next;
+    uint16_t i,retired; uint32_t cutoff; ucn_result_t r;
+    if(!actor_idle(d,now)) return UCN_ERR_STATE;
+    r=successor_ready(d,peer,now); if(r!=UCN_OK) return r;
+    b=d->root; old=&b->neighbors[peer]; next=d->pending[peer];
+    d->acl_blocked_service[peer]=0U;
+    for(i=0U;i<b->endpoint_count;++i) {
+        if(b->endpoints[i].security!=old->security || !same_handle(b->endpoints[i].session,old->session)) continue;
+        r=successor_endpoint(d,next,i,now,&d->acl_blocked_service[peer]); if(r!=UCN_OK) return r;
+    }
+    /* The idle facade snapshots all pre-handoff enqueues at one instant.
+     * Publish this boundary only if route retirement also succeeds. This
+     * excludes old commands without nesting the facade and route locks. */
+    r=ucn_native_backend_command_order(d->native,NULL,&cutoff); if(r!=UCN_OK) return r;
+    /* Route owner preflights its own pending reverse replies before erasing
+     * any history. Nothing after this point takes a lock or can reject. */
     r=ucn_i_route_retire_peer_history(b->routes,&d->peer_history[peer],&retired); if(r!=UCN_OK) return r;
-    r=ucn_i_native_reauth_handoff(d->reauth[peer],now,&d->established); if(r!=UCN_OK) return r;
+    ucn_i_native_reauth_publish_handoff(d->reauth[peer]);
     for(i=0U;i<b->endpoint_count;++i) {
         ucn_i_native_endpoint_t *e=&b->endpoints[i];
         if(e->security==old->security && same_handle(e->session,old->session)) {
+            d->retired_command_order[i]=cutoff;
             e->session=next->config.session; e->facts.now_us=now; e->facts.policy_generation=d->candidate.policy_generation;
+            e->facts.link_generation=d->candidate.link_generation;
             memcpy(e->fingerprint,d->candidate.origin_fingerprint,16U); ++b->endpoint_generation[i]; b->endpoint_fenced[i]=0U;
         }
     }
     old->session=next->config.session; old->facts.now_us=now; old->facts.policy_generation=d->candidate.policy_generation;
+    old->facts.link_generation=d->candidate.link_generation;
     memcpy(old->fingerprint,d->candidate.hop_fingerprint,16U); memcpy(old->control_fingerprint,d->candidate.origin_fingerprint,16U);
     b->neighbor_fenced[peer]=0U; b->now=now;
     d->current[peer]=next; d->pending[peer]=NULL; d->predecessor[peer]=d->reference;
-    d->peer_history[peer]=d->retired_peer; d->physical_mtu[peer]=physical;
+    d->peer_history[peer]=d->retired_peer;
     /* Peer authenticated traffic under the successor proves ACCEPT reception.
      * It is now safe to stop the cached reply, not to discard its real token. */
     return UCN_OK;
@@ -284,4 +439,44 @@ ucn_result_t ucn_i_native_dynamic_detach_reauth(ucn_i_native_dynamic_t *d,uint16
         d->pending[peer] || d->root->neighbor_fenced[peer] || !d->reauth[peer]->handed_off) return UCN_ERR_STATE;
     if(ucn_i_native_reauth_quiescent(d->reauth[peer],&quiet)!=UCN_OK || !quiet) return UCN_ERR_STATE;
     d->reauth[peer]=NULL; return UCN_OK;
+}
+ucn_result_t ucn_i_native_dynamic_expire_pending(ucn_i_native_dynamic_t *d,uint16_t peer,uint64_t now)
+{
+    ucn_i_native_capability_t *next; ucn_i_native_reauth_t *reauth;
+    const ucn_i_native_neighbor_t *old; ucn_i_capability_query_t exact;
+    bool quiet=false; ucn_result_t r;
+    if(!actor_idle(d,now) || peer>=d->root->neighbor_count || !d->root->neighbor_fenced[peer] ||
+        !(next=d->pending[peer]) || !(reauth=d->reauth[peer]) || reauth->handed_off || !reauth->active ||
+        !same_handle(reauth->session,next->config.session) ||
+        next->reference.session_generation!=next->config.candidate.session_generation ||
+        (!next->selected_ready && !d->pending_expiring[peer]) || now<next->now_us || now<reauth->now_us) return UCN_ERR_STATE;
+    /* The received Discovery/Capability lease may end before the local
+     * exchange deadline. Only a real exact-record timeout qualifies then. */
+    if(!d->pending_expiring[peer] && now<next->config.deadline_us && now<next->config.candidate.expires_at_us) {
+        r=ucn_i_capability_get(next->config.capability_owner,&next->reference,now,&d->cached);
+        if(r!=UCN_ERR_TIMEOUT) return r==UCN_OK ? UCN_ERR_STATE : r;
+    }
+    old=&d->root->neighbors[peer];
+    r=ucn_i_native_routed_session_drained(d->root,d->native,old->security,old->session,&quiet);
+    if(r!=UCN_OK || !quiet) return UCN_ERR_STATE;
+    /* Stop both leaves and fence the exact staged Security slot. The old
+     * Native group and route history do not change. No TX retire/cancel here:
+     * Native step owns the bounded, real physical terminal processing. */
+    d->pending_expiring[peer]=1U;
+    d->root->now=now;
+    r=ucn_i_native_reauth_stop(reauth,now); if(r!=UCN_OK) return r;
+    r=ucn_i_native_capability_stop(next,now); if(r!=UCN_OK) return r;
+    /* The selected advertisement already replaced the prior Owner slot.
+     * Revoke its exact record in place: never expose it again, but retain the
+     * reference that the next authenticated replacement must prove. */
+    exact.requested_generation=next->remote_record.capability_generation;
+    memcpy(exact.known_digest,next->remote_digest,sizeof(exact.known_digest));
+    r=ucn_i_capability_revoke(next->config.capability_owner,&next->reference,&exact); if(r!=UCN_OK) return r;
+    if(ucn_i_native_capability_quiescent(next,&quiet)!=UCN_OK || !quiet ||
+        ucn_i_native_reauth_quiescent(reauth,&quiet)!=UCN_OK || !quiet) return UCN_ERR_STATE;
+    r=ucn_i_security_retire_fenced(old->security,next->config.session); if(r!=UCN_OK) return r;
+    d->predecessor[peer]=next->reference;
+    d->pending[peer]=NULL; d->reauth[peer]=NULL;
+    d->acl_blocked_service[peer]=0U; d->pending_expiring[peer]=0U;
+    return UCN_OK;
 }

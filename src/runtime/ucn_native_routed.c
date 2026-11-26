@@ -1,4 +1,5 @@
 #include "internal/ucn_native_routed.h"
+#include "native/ucn_native_service.h"
 #include "internal/ucn_stack.h"
 #include "internal/ucn_native_route_control.h"
 #include "internal/ucn_checked.h"
@@ -355,7 +356,7 @@ static ucn_result_t send(void *ctx, const ucn_native_channel_t *c,
     b->now = now; e = &b->endpoints[i];
     r = endpoint_current(b, i, UCN_I_SECURITY_ACCESS_OUTBOUND, now); if (r != UCN_OK) { return r; }
 #if UCN_FEATURE_NATIVE_DYNAMIC_ENABLED
-    if(b->dynamic) { r=ucn_i_native_dynamic_message(b->dynamic,i,c->payload_bytes,now); if(r!=UCN_OK) return r; }
+    if(b->dynamic) { r=ucn_i_native_dynamic_message(b->dynamic,i,c->payload_bytes,now,payload); if(r!=UCN_OK) return r; }
 #endif
     if (b->session_view.origin_level + 1U < c->security_minimum) { return UCN_ERR_SECURITY; }
     memset(&b->domain, 0, sizeof(b->domain)); binding_copy(&b->domain.origin, &e->facts.local);
@@ -391,7 +392,7 @@ static UCN_I_STACK_PHASE ucn_result_t receive_endpoint(ucn_i_native_routed_t *b,
     e = &b->endpoints[i];
     r = endpoint_current(b, i, UCN_I_SECURITY_ACCESS_INBOUND, b->now); if (r != UCN_OK) { return r; }
 #if UCN_FEATURE_NATIVE_DYNAMIC_ENABLED
-    if(b->dynamic) { r=ucn_i_native_dynamic_message(b->dynamic,i,b->rx.frame_bytes-9U-2U*b->width-32U,b->now); if(r!=UCN_OK) return r; }
+    if(b->dynamic) { r=ucn_i_native_dynamic_message(b->dynamic,i,b->rx.frame_bytes-9U-2U*b->width-32U,b->now,NULL); if(r!=UCN_OK) return r; }
 #endif
     memset(&b->open_work.open, 0, sizeof(b->open_work.open));
     b->open_work.open.session = e->session; b->open_work.open.facts = &b->current_facts;
@@ -572,7 +573,12 @@ static bool assembly_valid(ucn_i_native_routed_t *b)
             e->reserved_zero || (e->minimum != UCN_NATIVE_ORIGIN_AUTH && e->minimum != UCN_NATIVE_ENCRYPTED) ||
             (endpoint_current(b, i, UCN_I_SECURITY_ACCESS_INBOUND, b->now) != UCN_OK &&
              endpoint_current(b, i, UCN_I_SECURITY_ACCESS_OUTBOUND, b->now) != UCN_OK)) { return false; }
-        for (j = 0U; j < i; ++j) { if (e->source.address == b->endpoints[j].source.address) { return false; } }
+        for (j = 0U; j < i; ++j) {
+            const ucn_i_native_endpoint_t *p = &b->endpoints[j];
+            if (e->source.address == p->source.address &&
+                (e->service == p->service || memcmp(&e->source,&p->source,sizeof(e->source)) ||
+                 memcmp(&e->facts.peer,&p->facts.peer,sizeof(e->facts.peer)))) { return false; }
+        }
     }
     for (i = 0U; i < b->neighbor_count; ++i) {
         const ucn_i_native_neighbor_t *n = &b->neighbors[i];
@@ -637,14 +643,22 @@ static bool session_is(ucn_i_security_owner_t *a, ucn_i_security_handle_t ah,
     ucn_i_security_owner_t *b, ucn_i_security_handle_t bh)
 { return a == b && memcmp(&ah, &bh, sizeof(ah)) == 0; }
 
+static UCN_I_STACK_PHASE ucn_result_t fence_facade_endpoint(const ucn_i_native_routed_t *b,
+    ucn_native_t *native,uint16_t i,bool retire)
+{
+    const ucn_i_native_endpoint_t *e=&b->endpoints[i];
+    ucn_native_scope_t scope={b->instance,b->endpoint_generation[i],(uint16_t)(i+1U),0U};
+    bool quiet;
+    return retire ? ucn_native_backend_retire_service(native,e->service,e->source,scope) :
+        ucn_native_backend_service_quiescent(native,e->service,e->source,scope,&quiet);
+}
 ucn_result_t ucn_i_native_routed_fence_session(ucn_i_native_routed_t *b,
     ucn_native_t *native, ucn_i_security_owner_t *owner,
     ucn_i_security_handle_t session, uint64_t now)
 {
     uint16_t i, invalidated;
-    bool found = false, quiet;
+    bool found = false;
     ucn_result_t r;
-    ucn_native_scope_t scope = {0};
     if (!b || b->port.context != b || !native || !owner) { return UCN_ERR_ARGUMENT; }
     if (!gate_idle(b) || b->lifecycle != UCN_LIFECYCLE_RUNNING || now < b->now) { return UCN_ERR_STATE; }
     r = ucn_native_backend_check_binding(native, &b->port);
@@ -652,11 +666,10 @@ ucn_result_t ucn_i_native_routed_fence_session(ucn_i_native_routed_t *b,
     /* Preflight Native's actor gate before irreversible Security revocation.
      * 先预检Facade调用域，再不可逆撤权；回调/step内零写拒绝。 */
     for (i = 0U; i < b->endpoint_count; ++i) {
-        scope.instance = b->instance; scope.slot = (uint16_t)(i + 1U);
-        scope.generation = b->endpoint_generation[i];
-        r = ucn_native_backend_peer_quiescent(native, b->endpoints[i].source, scope, &quiet);
+        if (!session_is(b->endpoints[i].security, b->endpoints[i].session, owner, session)) { continue; }
+        r = fence_facade_endpoint(b,native,i,false);
         if (r != UCN_OK && r != UCN_ERR_NOT_FOUND) { return r; }
-        if (session_is(b->endpoints[i].security, b->endpoints[i].session, owner, session)) { found = true; }
+        found = true;
     }
     for (i = 0U; i < b->neighbor_count; ++i) {
         if (session_is(b->neighbors[i].security, b->neighbors[i].session, owner, session)) { found = true; }
@@ -668,9 +681,7 @@ ucn_result_t ucn_i_native_routed_fence_session(ucn_i_native_routed_t *b,
     for (i = 0U; i < b->endpoint_count; ++i) {
         if (!session_is(b->endpoints[i].security, b->endpoints[i].session, owner, session)) { continue; }
         b->endpoint_fenced[i] = 1U;
-        scope.instance = b->instance; scope.slot = (uint16_t)(i + 1U);
-        scope.generation = b->endpoint_generation[i];
-        r = ucn_native_backend_retire_peer(native, b->endpoints[i].source, scope);
+        r = fence_facade_endpoint(b,native,i,true);
         if (r != UCN_OK && r != UCN_ERR_NOT_FOUND) { b->lifecycle = UCN_LIFECYCLE_FAULT; return r; }
         if (b->tx_endpoint == i) { b->tx_pending = 0U; b->tx_prepared = 0U; }
         if (b->rx_ready && b->received.scope.slot == i + 1U) { b->rx_ready = 0U; }
@@ -715,7 +726,7 @@ ucn_result_t ucn_i_native_routed_session_drained(ucn_i_native_routed_t *b,
             ((b->tx_live || b->tx_pending || b->tx_prepared) && b->tx_endpoint == i)) { drained = false; }
         scope.instance = b->instance; scope.slot = (uint16_t)(i + 1U);
         scope.generation = b->endpoint_generation[i];
-        r = ucn_native_backend_peer_quiescent(native, b->endpoints[i].source, scope, &app);
+        r = ucn_native_backend_service_quiescent(native, b->endpoints[i].service, b->endpoints[i].source, scope, &app);
         if (r != UCN_OK && r != UCN_ERR_NOT_FOUND) { return r; }
         if (r == UCN_OK && !app) { drained = false; }
     }

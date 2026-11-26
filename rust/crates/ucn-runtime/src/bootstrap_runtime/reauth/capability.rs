@@ -130,11 +130,12 @@ impl<'gate, const B: usize> PeerReauthRuntime<'_, 'gate, B> {
             return self.receive(a, signer, now);
         }
         let peer = self.session(a, s, now)?;
-        let claim = a.rx_claim(&mut self.io.raw)?;
-        let valid = claim.link == self.io.config.link
-            && claim.meta.timestamp_us != 0
-            && claim.meta.timestamp_us <= now
-            && claim.meta.sender_discriminator == self.policy.peer_discriminator;
+        let claim = a.rx_claim_from(
+            &mut self.io.raw,
+            self.io.config.link,
+            self.policy.peer_discriminator,
+        )?;
+        let valid = claim.meta.timestamp_us != 0 && claim.meta.timestamp_us <= now;
         a.rx_retire(claim.token)?;
         if !valid {
             return Err(Error::Access);
@@ -164,6 +165,14 @@ impl<'gate, const B: usize> PeerReauthRuntime<'_, 'gate, B> {
                 scratch,
                 &self.io.raw[..claim.frame_bytes],
             )?;
+        // An authenticated successor control frame ends the old Reauth receive lane.
+        // An interleaved partial ACCEPT can no longer complete and owns no RX token.
+        if !self.peer_ready {
+            self.assembly_stage = None;
+            self.assembly_next = 0;
+            self.assembly_transaction = 0;
+            self.assembly.fill(0);
+        }
         self.peer_ready = true; // Only actual successful Security/ACL admission can close Accept retry.
         Ok(true)
     }
@@ -267,5 +276,152 @@ impl<'gate, const B: usize> PeerReauthRuntime<'_, 'gate, B> {
     #[must_use]
     pub fn capability_phase(&self) -> Option<CapabilityPhase> {
         self.capability.as_ref().map(CapabilityRuntime::phase)
+    }
+
+    #[cfg(feature = "native-routed")]
+    /// Check exact live Session, confirmed profile and actual physical reply retirement.
+    /// # Errors
+    /// Pending, stale, unconfirmed or physically unretired work rejects.
+    pub fn native_handoff_ready<
+        const S: usize,
+        const R: usize,
+        const L: usize,
+        const T: usize,
+        const X: usize,
+    >(
+        &self,
+        a: &AdapterOwner<'_, L, T, X, B>,
+        s: &SecurityOwner<'gate, S, R>,
+        now: u64,
+    ) -> Result<()> {
+        self.ready_for_native(a, s, now).map(|_| ())
+    }
+
+    #[cfg(feature = "native-routed")]
+    pub(crate) const fn retains_native_reply(&self) -> bool {
+        !self.policy.initiator
+    }
+
+    #[cfg(feature = "native-routed")]
+    pub(crate) fn native_expiry_handle(&self) -> Option<ucn_security::SessionHandle> {
+        if self.phase == PeerReauthPhase::Stopped
+            && self.capability_phase() == Some(CapabilityPhase::Fenced)
+        {
+            self.session.map(|(session, _)| session)
+        } else {
+            None
+        }
+    }
+
+    #[cfg(feature = "native-routed")]
+    pub(crate) fn expire_native_pending<
+        const S: usize,
+        const R: usize,
+        const L: usize,
+        const T: usize,
+        const X: usize,
+    >(
+        &mut self,
+        adapter: &mut AdapterOwner<'_, L, T, X, B>,
+        security: &mut SecurityOwner<'gate, S, R>,
+        driver: &mut impl TxDriver,
+        now: u64,
+    ) -> Result<bool> {
+        if self.io.config.gate.is_active()
+            || !core::ptr::eq(security.callback_gate(), self.io.config.gate)
+            || now < self.io.now
+            || adapter.link_handle(usize::from(self.io.config.link.slot()))? != self.io.config.link
+            || self.work.is_some()
+        {
+            return Err(Error::State);
+        }
+        let (session, candidate) = self.session.ok_or(Error::State)?;
+        let cap = self.capability.as_mut().ok_or(Error::State)?;
+        if self.phase == PeerReauthPhase::Established
+            && cap.phase() == CapabilityPhase::Confirmed
+            && (now >= candidate.expires_at_us || cap.native_pending_expired(now))
+        {
+            security.fence(session)?;
+            cap.close_native_pending();
+            self.phase = PeerReauthPhase::Stopped;
+            self.io.stopped = true;
+            self.assembly_stage = None;
+            self.native_acl_blocked = None;
+        } else if self.phase != PeerReauthPhase::Stopped || cap.phase() != CapabilityPhase::Fenced {
+            return Err(Error::State);
+        }
+        // Keep shared RX enabled. Retire only input from this exact physical peer.
+        self.io.retire_tx(adapter, driver, now)?;
+        let quiet = cap.retire_native_pending(adapter, driver, now)?;
+        if adapter.rx_discard_from(self.io.config.link, self.policy.peer_discriminator)?
+            || !quiet
+            || self.io.tx.is_some()
+        {
+            return Ok(false);
+        }
+        security.retire_fenced(session)?;
+        self.session = None;
+        Ok(true)
+    }
+
+    #[cfg(feature = "native-routed")]
+    pub(crate) fn ready_for_native<
+        const S: usize,
+        const R: usize,
+        const L: usize,
+        const T: usize,
+        const X: usize,
+    >(
+        &self,
+        a: &AdapterOwner<'_, L, T, X, B>,
+        s: &SecurityOwner<'gate, S, R>,
+        now: u64,
+    ) -> Result<(
+        crate::JournalPeer,
+        &ucn_capability::CapabilityOwner<1>,
+        ucn_capability::PeerCapabilityRef,
+        ucn_capability::MessageClass,
+    )> {
+        if self
+            .capability
+            .as_ref()
+            .is_some_and(|cap| cap.native_pending_expired(now))
+        {
+            return Err(Error::Timeout);
+        }
+        if !a.tx_is_quiescent()
+            || !a.rx_is_idle()
+            || self.assembly_stage.is_some()
+            || self.io.tx.as_ref().is_some_and(|v| v.token.is_some())
+        {
+            return Err(Error::State);
+        }
+        let peer = self.session(a, s, now)?;
+        let selected = self.selected_capability(a, s, now)?;
+        if selected.hop_suite_bits & 2 == 0 || selected.e2e_suite_bits & 2 == 0 {
+            return Err(Error::Policy);
+        }
+        let (source, reference) = self
+            .capability
+            .as_ref()
+            .ok_or(Error::State)?
+            .handoff_cache()?;
+        Ok((peer, source, reference, selected.max_message_class))
+    }
+
+    #[cfg(feature = "native-routed")]
+    pub(crate) fn finish_native_handoff(
+        &mut self,
+        retained: Option<&mut Option<CapabilityRuntime<'gate, B>>>,
+    ) {
+        self.phase = PeerReauthPhase::HandedOff;
+        self.io.stopped = true;
+        self.io.tx = None;
+        self.session = None;
+        if let Some(retained) = retained {
+            core::mem::swap(retained, &mut self.capability);
+        } else {
+            self.capability = None;
+        }
     }
 }

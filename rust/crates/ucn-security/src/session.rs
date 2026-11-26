@@ -982,6 +982,66 @@ impl<'a, const SESSIONS: usize, const REPLAY_SLOTS: usize>
         Ok(())
     }
 
+    /// Trusted Coordinator sub-operation for an unpublished Reauth successor.
+    ///
+    /// The caller must prove that the exact old routed batch is fenced and the
+    /// new batch has not been published. Existing rules, including control
+    /// grants, are preserved verbatim; only the failed Service's data grants
+    /// may be appended. Both snapshots are immutable and live for `'a`.
+    ///
+    /// # Errors
+    /// Reentry, invalid active facts, missing explicit ACL, or a non-exact append.
+    #[doc(hidden)]
+    pub fn repair_staged_data_acl(
+        &mut self,
+        predecessor: SessionHandle,
+        session: SessionHandle,
+        service: ServiceId,
+        rules: &'a [AclRule],
+        facts: CurrentFacts,
+    ) -> Result<()> {
+        if rules.len() > SESSION_ACL_MAX_RULES {
+            return Err(Error::Argument);
+        }
+        if self.config.provider_gate.is_active() {
+            return Err(Error::State);
+        }
+        let old = self.slot(predecessor)?;
+        let prior_candidate = old.candidate.ok_or(Error::State)?;
+        if old.phase != SessionPhase::Fenced
+            || prior_candidate.local != facts.local
+            || prior_candidate.peer != facts.peer
+            || prior_candidate.link_generation != facts.link_generation
+            || prior_candidate.session_generation.get() >= session.session_generation.get()
+        {
+            return Err(Error::State);
+        }
+        let slot = self.slot_mut(session)?;
+        let candidate = slot.candidate.ok_or(Error::State)?;
+        validate_active_slot(slot, candidate, facts)?;
+        if candidate.hop_profile != HopProfile::H1 {
+            return Err(Error::State);
+        }
+        let prior = slot.acl.ok_or(Error::State)?;
+        if rules.len() <= prior.len() || !rules.starts_with(prior) {
+            return Err(Error::Argument);
+        }
+        for (i, rule) in rules.iter().enumerate().skip(prior.len()) {
+            if rule.service != service
+                || rule.protocol_opcode != 0
+                || rule.peer_principal != candidate.peer.principal
+                || rule.peer_binding_generation != candidate.peer.generation
+                || (rule.context_fingerprint != candidate.origin_fingerprint
+                    && rule.context_fingerprint != candidate.hop_fingerprint)
+                || rules[..i].contains(rule)
+            {
+                return Err(Error::Argument);
+            }
+        }
+        slot.acl = Some(rules);
+        Ok(())
+    }
+
     /// 绑定 Coordinator 实际提交得到的精确 Persistence Handle。
     ///
     /// # Errors

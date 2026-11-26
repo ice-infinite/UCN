@@ -14,12 +14,11 @@ Neighbor绑定实际Link/Generation、精确物理来源/目的定位、当前Ho
 当前Security Session/ACL/期限和真实Link代际仍逐次检查。Rust接已有RoutedNode，可复验实际动态
 Identity父域及认证Capability。两侧安全底线相同，但工厂支持集合不同，不能据此宣称C动态准入完成。
 
-C首版还有两项保守装配限制：每个Peer最多登记一个Service Endpoint；同Service登记的全部
-Endpoint都必须满足使用该Service的Channel最低保护，即便某Endpoint未被该Channel引用。
-因此混合O1/O2 Peer时，不能据此宣称C可建立只引用O2子集的Encrypted Channel。
-Rust已有Endpoint支持同Session不同Service，按Channel引用集合核验；这两项不是共同Wire限制。
-未来放宽C工厂时须保持同地址完整Binding/Session/标签一致、拒绝重复(Peer,Service)，并增加
-共享Origin计数器及“未引用低保护Peer不阻断、实际引用则拒绝”的区分性回归，不得直接删除预检。
+C首版每个Peer限一个Service。当前H1装配支持同一个精确Session的不同Service Endpoint，
+仍要求同地址完整Binding、Session和身份标签一致，并拒绝重复的(Peer,Service)。
+[合同26](26-C动态接入原生后端与受控热续接合同.md)约束这组端点的原子热续接及共享Origin序号。
+C的同Service最低保护装配规则仍不变，即使该Channel没有引用某个Endpoint也要满足该规则；
+不能宣称C可通过只选择O2子集而绕开该预检。Rust按Channel引用集合核验。它们不是Wire限制。
 
 Native Channel继续唯一Service、固定Schema与长度，多个Peer可以共享同Channel/Service。
 本轮不新增动态Topic/Schema、RPC、Reliable、Transfer、Group或Timed语义。

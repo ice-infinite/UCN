@@ -1146,6 +1146,7 @@ dependencies = [
 name = "ucn-capability"
 version = "0.0.0"
 dependencies = [
+ "ucn-digest",
  "ucn-security",
  "ucn-types",
 ]
@@ -1158,6 +1159,13 @@ dependencies = [
  "ucn-owner",
  "ucn-types",
  "ucn-wire",
+]
+
+[[package]]
+name = "ucn-digest"
+version = "0.0.0"
+dependencies = [
+ "ucn-types",
 ]
 
 [[package]]
@@ -1208,6 +1216,7 @@ dependencies = [
 name = "ucn-security"
 version = "0.0.0"
 dependencies = [
+ "ucn-digest",
  "ucn-owner",
  "ucn-persistence",
  "ucn-types",

@@ -1,6 +1,6 @@
 //! Monotonic local registry fence, exact physical drain and durable successor handoff.
 //! 单向本地登记围栏、精确物理排空与真实耐久后继交接；不是线上握手。
-use super::{DatagramEndpointHandle, RoutedNode};
+use super::{DatagramEndpointHandle, Endpoint, RoutedNode};
 use ucn_identity::{BindingHandle, IdentityOwner};
 use ucn_security::{CurrentFacts, Fingerprint, SecurityOwner, SessionHandle};
 use ucn_types::{Error, Result};
@@ -149,6 +149,30 @@ impl<
         now: u64,
     ) -> Result<DatagramEndpointHandle> {
         self.clock(now, false)?;
+        let (slot, next, generation) = self.prepare_endpoint_rebind(
+            handle,
+            session,
+            facts,
+            fingerprint,
+            parents,
+            identity,
+            security,
+            now,
+        )?;
+        Ok(self.publish_endpoint_rebind(slot, &next, generation))
+    }
+
+    pub(super) fn prepare_endpoint_rebind<const N: usize, const S: usize, const R: usize>(
+        &self,
+        handle: DatagramEndpointHandle,
+        session: SessionHandle,
+        facts: CurrentFacts,
+        fingerprint: Fingerprint,
+        parents: [BindingHandle; 2],
+        identity: &IdentityOwner<'_, N>,
+        security: &SecurityOwner<'_, S, R>,
+        now: u64,
+    ) -> Result<(usize, Endpoint, u32)> {
         let slot = self.endpoint_index(handle)?;
         let old = self.endpoints[slot].ok_or(Error::NotFound)?;
         if !old.fenced || !self.session_drained(old.session) {
@@ -195,12 +219,21 @@ impl<
         let generation = self.endpoint_generations[slot]
             .checked_add(1)
             .ok_or(Error::Exhausted)?;
-        self.endpoints[slot] = Some(next);
+        Ok((slot, next, generation))
+    }
+
+    pub(super) fn publish_endpoint_rebind(
+        &mut self,
+        slot: usize,
+        next: &Endpoint,
+        generation: u32,
+    ) -> DatagramEndpointHandle {
+        self.endpoints[slot] = Some(*next);
         self.endpoint_generations[slot] = generation;
-        Ok(DatagramEndpointHandle {
+        DatagramEndpointHandle {
             owner: self.control.config.owner,
             slot,
             generation,
-        })
+        }
     }
 }

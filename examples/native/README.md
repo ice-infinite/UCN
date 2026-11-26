@@ -12,7 +12,8 @@ C99、C++17、Rust复用各自真实Core/Adapter。示例完全软件回环，�
 | 普通业务发布订阅 | C `ucn_publish(native,publisher,bytes,len)`；C++ `Publisher<Codec>`；Rust `Publisher<Message>` | 预配置通道/Schema、固定fanout、独立应用执行器 |
 | Callback中点对点 | C `ucn_native_send`；Rust `Inbox::send` | 只向通道已登记的目标复制deferred命令 |
 | 单个固定 Session 的认证/加密发布订阅 | C `ucn_native_init_backend`；Rust `NativeSessionBackend` | 已耐久ACTIVE的H0 Session、一个Service、O1/O2、单帧BE；见第7节 |
-| 可靠传输、动态发现/路由、RPC、严格源年龄、ROS | 后续后端/阶段 | **没有在此接口闭环；不得把O0静默当作这些能力** |
+| 动态入网、认证路径、原句柄续接（仓库内） | [C↔Rust Host 联测](../../docs/00-项目管理/13-C-Rust动态接入软件互通实施计划.md) | C Lite/Full 与 Rust 私有装配；不由此静态安装示例启用，不是产品固件 |
+| 可靠传输、RPC、严格源年龄、ROS | 后续后端/阶段 | **不属于此静态示例；不得把 O0 静默当作这些能力** |
 
 静态示例只有产品明确声明的隔离可信网络：`C1/O0/H0/BestEffort/OneWay`。
 静态后端遇到`OriginAuth`、`Encrypted`仍返回`Unsupported`；只有显式装配认证后端才能满足它们。

@@ -166,6 +166,27 @@ impl<'root, 'gate, const B: usize> BootstrapJoin<'root, 'gate, B> {
         }
         Ok(v)
     }
+    /// Return the exact committed device Binding for a successor Coordinator.
+    /// 返回已提交的精确设备 Binding，供后继协调器复验；不授予 Session 权限。
+    /// # Errors
+    /// Pending, stopped, stale or mismatched JOIN/Identity rejects.
+    pub fn device_binding<const N: usize>(
+        &self,
+        identity: &IdentityOwner<'_, N>,
+        now: u64,
+    ) -> Result<BindingHandle> {
+        if self.work.is_some()
+            || self.exchange.phase != Phase::FinalDurable
+            || self.exchange.io.stopped
+            || self.exchange.io.failed
+            || self.exchange.io.config.gate.is_active()
+            || now < self.exchange.io.now
+        {
+            return Err(Error::State);
+        }
+        self.live_binding(identity, now)?;
+        self.binding.ok_or(Error::State)
+    }
     /// Two authentication events keep the existing bounded Provider path.
     /// 双向认证事件沿用已有有界Provider路径。
     /// # Errors

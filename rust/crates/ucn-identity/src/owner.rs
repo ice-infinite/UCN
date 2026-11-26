@@ -790,6 +790,27 @@ impl<'a, const BINDINGS: usize> IdentityOwner<'a, BINDINGS> {
         self.authority.epoch.ok_or(Error::State)
     }
 
+    /// Verify that an Authority record is being read from the same Foundation
+    /// consumer scope used to activate this Identity Owner's Authority.
+    ///
+    /// # Errors
+    /// Reject a different domain, Runtime, Persistence Owner, or consumer.
+    pub fn validate_authority_storage<const D: usize, const B: usize, const S: usize>(
+        &self,
+        store: &ucn_persistence::PersistenceOwner<'_, D, B, S>,
+        domain: DomainKey,
+    ) -> Result<()> {
+        if domain != self.config.authority_domain {
+            return Err(Error::Config);
+        }
+        store.validate_consumer(
+            self.config.runtime_instance,
+            self.config.persistence_owner_instance,
+            domain,
+            self.config.persistence_business_owner_instance,
+        )
+    }
+
     /// Issue a private-field fresh Authority fact for Coordinator-routed consumers.
     /// `为Coordinator路由消费者签发字段私有的新鲜Authority事实`。
     /// # Errors

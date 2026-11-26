@@ -11,6 +11,8 @@ use ucn_native::{
     Channel, CommandPort, Destination, Inbox, NativeRoot, QueuePolicy, Sample, SampleHandler,
     SecurityMinimum, Source,
 };
+#[path = "native/handoff.rs"]
+mod handoff;
 
 #[test]
 fn native_routed_api_uses_current_endpoint_and_original_receive_metadata() {
@@ -25,7 +27,7 @@ fn native_routed_api_uses_current_endpoint_and_original_receive_metadata() {
         let resources = NativeRoutedResources {
             identity: &a.identity,
             security: &mut a.security,
-            capabilities: &a.caps,
+            capabilities: &mut a.caps,
             adapter: &mut a.adapter,
             crypto: &mut a.crypto,
             counters: &mut a.counters,
@@ -85,7 +87,7 @@ fn native_local_channel_must_fit_an_actual_outbound_endpoint_policy() {
         let io = NativeRoutedResources {
             identity: &a.identity,
             security: &mut a.security,
-            capabilities: &a.caps,
+            capabilities: &mut a.caps,
             adapter: &mut a.adapter,
             crypto: &mut a.crypto,
             counters: &mut a.counters,
@@ -133,48 +135,89 @@ fn native_local_channel_must_fit_an_actual_outbound_endpoint_policy() {
 }
 
 fn permanent_nodes(encrypted: bool) -> [&'static mut Node<'static>; 3] {
-    let mut nodes = Vec::new();
-    for id in 0..3 {
-        with_store(|store, media| {
-            let gate = Box::leak(Box::new(
-                CallbackGate::new(101 + u32::try_from(id).unwrap()).unwrap(),
-            ));
-            let ingress = Box::leak(Box::new(
-                MeshIngress::new(201 + u32::try_from(id).unwrap()).unwrap(),
-            ));
-            let domains = Box::leak(Box::new([DOMAINS[1], DOMAINS[2], DOMAINS[3]]));
-            let mut cs = candidates(id);
-            if id != 1 {
-                let mut end = c1_path::endpoint_candidate(id, 2 - id);
-                if encrypted {
-                    end.origin_level = SecurityLevel::Confidential;
-                    end.origin_tx.suite = SuiteId::OriginAes128Gcm;
-                    end.origin_rx.suite = SuiteId::OriginAes128Gcm;
-                }
-                cs.push(end);
-            }
-            let ds = Box::leak(rules(&cs).into_boxed_slice());
-            let acl = Box::leak(acl(&cs).into_boxed_slice());
-            nodes.push(Box::leak(Box::new(node(
-                id, 256, gate, ingress, domains, &cs, ds, acl, store, media,
-            ))));
-        });
+    let [a, b, c] = core::array::from_fn(|id| {
+        let mut result = None;
+        with_store(|p, m| result = Some(permanent_node(id, encrypted, p, m)));
+        result.unwrap()
+    });
+    admit_mesh(a, b, c);
+    [a, b, c]
+}
+fn permanent_node(
+    id: usize,
+    encrypted: bool,
+    store: &mut Store<'_>,
+    media: &mut MeshMedia,
+) -> &'static mut Node<'static> {
+    let gate = Box::leak(Box::new(
+        CallbackGate::new(101 + u32::try_from(id).unwrap()).unwrap(),
+    ));
+    let ingress = Box::leak(Box::new(
+        MeshIngress::new(201 + u32::try_from(id).unwrap()).unwrap(),
+    ));
+    let domains = Box::leak(Box::new([DOMAINS[1], DOMAINS[2], DOMAINS[3]]));
+    let mut cs = candidates(id);
+    if id != 1 {
+        let mut end = c1_path::endpoint_candidate(id, 2 - id);
+        if encrypted {
+            end.origin_level = SecurityLevel::Confidential;
+            end.origin_tx.suite = SuiteId::OriginAes128Gcm;
+            end.origin_rx.suite = SuiteId::OriginAes128Gcm;
+        }
+        cs.push(end);
     }
-    let [a, b, c]: [_; 3] = nodes.try_into().ok().unwrap();
+    let ds = Box::leak(rules(&cs).into_boxed_slice());
+    let acl = Box::leak(acl(&cs).into_boxed_slice());
+    Box::leak(Box::new(node(
+        id, 256, gate, ingress, domains, &cs, ds, acl, store, media,
+    )))
+}
+fn admit_mesh(a: &mut Node<'_>, b: &mut Node<'_>, c: &mut Node<'_>) {
     advertise(a, b);
     advertise(b, a);
     advertise(b, c);
     advertise(c, b);
-    [a, b, c]
 }
 
 struct MediaDriver {
     sent: &'static Outbox,
     backpressure: &'static Cell<usize>,
+    reply_probe: Option<&'static ReplyProbe>,
+}
+struct ReplyProbe {
+    armed: Cell<bool>,
+    token: Cell<Option<TxToken>>,
+    unknown_cancel: bool,
 }
 type Outbox = RefCell<Vec<(u32, Vec<u8>)>>;
+type NativeMeshBackend = NativeRoutedBackend<
+    'static,
+    'static,
+    'static,
+    MediaDriver,
+    test_cipher::TestCrypto,
+    Counters,
+    3,
+    12,
+    6,
+    2,
+    2,
+    256,
+    2,
+    4,
+    8,
+    2,
+    3,
+    4,
+    8,
+    3,
+    2,
+    1,
+    1,
+    320,
+>;
 type NativeFixture = (
-    NativeRoot,
+    NativeRoot<4, NativeMeshBackend>,
     &'static Received,
     &'static Outbox,
     Option<&'static Received>,
@@ -183,18 +226,34 @@ impl TxDriver for MediaDriver {
     fn submit(&mut self, _: LinkHandle, _: &[u8], _: TxToken) -> DriverSubmit {
         panic!("routed TX must select a precise neighbour locator")
     }
-    fn cancel(&mut self, _: TxToken) -> DriverCancel {
-        DriverCancel::Cancelled
+    fn cancel(&mut self, token: TxToken) -> DriverCancel {
+        match self.reply_probe.filter(|p| p.token.get() == Some(token)) {
+            Some(p) if p.unknown_cancel => DriverCancel::Unknown,
+            Some(_) => DriverCancel::NotCancelled,
+            None => DriverCancel::Cancelled,
+        }
     }
 }
 impl PeerTxDriver for MediaDriver {
-    fn submit_peer(&mut self, _: LinkHandle, to: u32, frame: &[u8], _: TxToken) -> DriverSubmit {
+    fn submit_peer(
+        &mut self,
+        _: LinkHandle,
+        to: u32,
+        frame: &[u8],
+        token: TxToken,
+    ) -> DriverSubmit {
         assert!((100..103).contains(&to));
         if frame[0] & 15 == 1 && self.backpressure.get() > 0 {
             self.backpressure.set(self.backpressure.get() - 1);
             return DriverSubmit::NotSubmitted;
         }
         self.sent.borrow_mut().push((to, frame.to_vec()));
+        if let Some(probe) = self.reply_probe {
+            if frame.get(27..29) == Some(&[1, 5]) && probe.armed.replace(false) {
+                assert!(probe.token.replace(Some(token)).is_none());
+                return DriverSubmit::Submitted;
+            }
+        }
         DriverSubmit::Complete(TerminalOutcome::Success)
     }
 }
@@ -238,9 +297,46 @@ fn channel(id: usize) -> Channel {
     c
 }
 fn native_root(node: &'static mut Node<'static>, delayed: bool) -> NativeFixture {
+    native_root_with_neighbors(node, delayed, 2).0
+}
+fn native_root_with_neighbors(
+    node: &'static mut Node<'static>,
+    delayed: bool,
+    backpressure: usize,
+) -> (
+    NativeFixture,
+    [Option<RoutePeerHandle>; 3],
+    ucn_native::Handle,
+) {
+    native_root_with_reply_probe(node, delayed, backpressure, None)
+}
+fn native_root_with_reply_probe(
+    node: &'static mut Node<'static>,
+    delayed: bool,
+    backpressure: usize,
+    reply_probe: Option<&'static ReplyProbe>,
+) -> (
+    NativeFixture,
+    [Option<RoutePeerHandle>; 3],
+    ucn_native::Handle,
+) {
+    native_root_with_peer_filter(node, delayed, backpressure, reply_probe, None)
+}
+fn native_root_with_peer_filter(
+    node: &'static mut Node<'static>,
+    delayed: bool,
+    backpressure: usize,
+    reply_probe: Option<&'static ReplyProbe>,
+    only: Option<usize>,
+) -> (
+    NativeFixture,
+    [Option<RoutePeerHandle>; 3],
+    ucn_native::Handle,
+) {
     // Every Peer has one Origin Endpoint for this Service. Direct peers reuse
     // the actual H1 Session; AC uses a different end-to-end H0 Session.
     let mut handles = Vec::new();
+    let mut neighbors = [None; 3];
     let mut routed = RoutedNode::<3, 12, 6, 2, 2, 256, 2, 4, 8, 2>::new(
         route_config(180 + u32::try_from(node.id).unwrap()),
         node.routes.config(),
@@ -253,23 +349,28 @@ fn native_root(node: &'static mut Node<'static>, delayed: bool) -> NativeFixture
         node.identity.callback_gate(),
     )
     .unwrap();
-    for remote in 0usize..3 {
+    for (remote, neighbor) in neighbors.iter_mut().enumerate() {
+        if only.is_some_and(|expected| remote != expected) {
+            continue;
+        }
         if remote.abs_diff(node.id) == 1 {
             let (peer, cap) = peer_reference(node, remote, 20);
-            routed
-                .register_neighbor(
-                    peer,
-                    [node.bindings[node.id], node.bindings[remote]],
-                    &node.identity,
-                    &node.security,
-                    &node.caps,
-                    cap,
-                    &node.adapter,
-                    1,
-                    100 + u32::try_from(remote).unwrap(),
-                    20,
-                )
-                .unwrap();
+            *neighbor = Some(
+                routed
+                    .register_neighbor(
+                        peer,
+                        [node.bindings[node.id], node.bindings[remote]],
+                        &node.identity,
+                        &node.security,
+                        &node.caps,
+                        cap,
+                        &node.adapter,
+                        1,
+                        100 + u32::try_from(remote).unwrap(),
+                        20,
+                    )
+                    .unwrap(),
+            );
         }
         if remote != node.id {
             let peer = node.peers[remote].unwrap();
@@ -302,13 +403,14 @@ fn native_root(node: &'static mut Node<'static>, delayed: bool) -> NativeFixture
     let sent = Box::leak(Box::new(RefCell::new(Vec::new())));
     let driver = Box::leak(Box::new(MediaDriver {
         sent,
-        backpressure: Box::leak(Box::new(Cell::new(2))),
+        backpressure: Box::leak(Box::new(Cell::new(backpressure))),
+        reply_probe,
     }));
     let id = node.id;
     let resources = NativeRoutedResources {
         identity: &node.identity,
         security: &mut node.security,
-        capabilities: &node.caps,
+        capabilities: &mut node.caps,
         adapter: &mut node.adapter,
         crypto: Box::leak(Box::new(test_cipher::TestCrypto::new(initial(
             fixed_binding(id),
@@ -319,26 +421,37 @@ fn native_root(node: &'static mut Node<'static>, delayed: bool) -> NativeFixture
         driver,
         scratch: Box::leak(Box::new(SecurityPacketWorkspace::<320>::new())),
     };
-    let backend = Box::leak(Box::new(
-        NativeRoutedBackend::new(
-            Box::leak(Box::new(routed)),
-            resources,
-            Box::leak(handles.into_boxed_slice()),
-            u64::try_from(id + 1).unwrap(),
-            20,
-        )
-        .unwrap(),
-    ));
-    let inbox = Box::leak(Box::new(Inbox::<4>::new()));
-    let mut root = NativeRoot::new(
-        backend,
-        inbox,
-        700 + u32::try_from(id).unwrap(),
-        &[channel(id)],
+    let backend = NativeRoutedBackend::new(
+        Box::leak(Box::new(routed)),
+        resources,
+        Box::leak(handles.into_boxed_slice()),
+        u64::try_from(id + 1).unwrap(),
+        20,
     )
     .unwrap();
+    #[cfg(feature = "peer-reauth")]
+    let backend = backend
+        .with_native_retry(Box::leak(Box::new(ucn_runtime::NativeRetryStorage::new())))
+        .unwrap();
+    let backend = Box::leak(Box::new(backend));
+    let inbox = Box::leak(Box::new(Inbox::<4>::new()));
+    let mut channel = channel(id);
+    if let Some(other) = only {
+        let binding = fixed_binding(other);
+        channel.targets = [None; 8];
+        channel.targets[0] = Some(Destination {
+            address: binding.address,
+            binding: binding.generation,
+        });
+        channel.sources[3 - id - other] = None;
+    }
+    let mut root =
+        NativeRoot::new_typed(backend, inbox, 700 + u32::try_from(id).unwrap(), &[channel])
+            .unwrap();
+    root.enable_lifecycle(Box::leak(Box::new(ucn_native::LifecycleStorage::new())))
+        .unwrap();
     let receiver = Box::leak(Box::new(Received(RefCell::new(Vec::new()))));
-    inbox.subscribe(1, receiver).unwrap();
+    let subscription = inbox.subscribe(1, receiver).unwrap();
     let retained: Option<&'static Received> = if delayed {
         let next = Box::leak(Box::new(Received(RefCell::new(Vec::new()))));
         inbox.subscribe(1, next).unwrap();
@@ -347,7 +460,23 @@ fn native_root(node: &'static mut Node<'static>, delayed: bool) -> NativeFixture
         None
     };
     root.start(30).unwrap();
-    (root, receiver, sent, retained)
+    ((root, receiver, sent, retained), neighbors, subscription)
+}
+
+#[test]
+fn native_routed_fence_retires_exact_target_and_rejects_foreign_handle() {
+    use ucn_runtime::RoutedPeerControl::{Drained, Fence};
+    let [a, b, _] = permanent_nodes(false);
+    let ((mut root, _, _, _), neighbors, _) = native_root_with_neighbors(a, false, 0);
+    let (_, foreign, _) = native_root_with_neighbors(b, false, 0);
+    let p = root.commands().publisher(1).unwrap();
+    root.commands().publish(p, b"pre").unwrap();
+    assert!(root.maintain(Fence(foreign[0].unwrap()), 31).is_err());
+    root.maintain(Fence(neighbors[1].unwrap()), 31).unwrap();
+    assert!(root.maintain(Drained(neighbors[1].unwrap()), 31).unwrap());
+    assert!(!root.quiescent());
+    root.step(32, 8).unwrap();
+    root.commands().publish(p, b"new").unwrap();
 }
 
 #[test]

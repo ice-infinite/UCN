@@ -63,6 +63,76 @@ fn owner_storage_never_copies_caller_owned_frame_arrays() {
     assert!(!std::mem::needs_drop::<SmallOwner>());
 }
 
+#[test]
+fn fenced_link_allows_exact_rx_discard_after_unknown_tx_completion() {
+    let ingress = Ingress::new(992).unwrap();
+    let mut owner = AdapterOwner::new(992, &ingress).unwrap();
+    let link = owner.open_link(0, 1, 64).unwrap();
+    let sibling = owner.open_link(1, 1, 64).unwrap();
+    owner.try_set_rx_enabled(true).unwrap();
+    let meta = RxMeta {
+        timestamp_us: 4,
+        sender_discriminator: 7,
+    };
+    ingress.rx_publish(link, &[1], meta).unwrap();
+    let kept = ingress.rx_publish(sibling, &[2], meta).unwrap();
+    let token = owner.tx_reserve(link, 1).unwrap();
+    let mut driver = ScriptDriver::new(&ingress, DriverSubmit::Submitted);
+    owner.tx_submit(token, &[3], &mut driver).unwrap();
+    driver.cancel_result = DriverCancel::Unknown;
+    assert_eq!(owner.tx_cancel(token, &mut driver), Err(Error::InDoubt));
+    assert!(owner.tx_retire(token).is_err());
+    assert_eq!(owner.rx_claim_from(&mut [0; 1], link, 7), Err(Error::State));
+
+    ingress
+        .tx_complete(token, TerminalOutcome::Success)
+        .unwrap();
+    owner.tx_retire(token).unwrap();
+    assert_eq!(owner.rx_discard_from(link, 8), Ok(false));
+    assert_eq!(owner.rx_discard_from(link, 7), Ok(true));
+    assert_eq!(owner.rx_discard_from(link, 7), Ok(false));
+    assert_eq!(owner.tx_reserve(link, 2), Err(Error::State));
+    let mut bytes = [0; 1];
+    let live = owner.rx_claim_from(&mut bytes, sibling, 7).unwrap();
+    assert_eq!((live.token, bytes), (kept, [2]));
+    owner.rx_retire(live.token).unwrap();
+}
+
+#[test]
+fn idle_reopen_preserves_unknown_tx_until_real_completion_and_retirement() {
+    let ingress = Ingress::new(993).unwrap();
+    let mut owner = AdapterOwner::new(993, &ingress).unwrap();
+    let link = owner.open_link(0, 1, 64).unwrap();
+    let token = owner.tx_reserve(link, 1).unwrap();
+    let mut driver = ScriptDriver::new(&ingress, DriverSubmit::Unknown);
+    assert_eq!(
+        owner.tx_submit(token, &[1], &mut driver),
+        Err(Error::InDoubt)
+    );
+    assert_eq!(owner.reopen_idle_link(link, 2, 64), Err(Error::State));
+    assert_eq!(owner.link_handle(0), Ok(link));
+    ingress
+        .tx_complete(token, TerminalOutcome::Success)
+        .unwrap();
+    assert_eq!(
+        owner.tx_view(token).unwrap().terminal,
+        Some(TerminalOutcome::Success)
+    );
+    assert_eq!(owner.reopen_idle_link(link, 2, 64), Err(Error::State));
+    owner.tx_retire(token).unwrap();
+    assert_eq!(
+        owner
+            .reopen_idle_link(link, 2, 64)
+            .unwrap()
+            .instance_generation(),
+        2
+    );
+    assert_eq!(
+        ingress.tx_complete(token, TerminalOutcome::Success),
+        Err(Error::NotFound)
+    );
+}
+
 struct ScriptDriver<'a> {
     ingress: &'a Ingress,
     submit_result: DriverSubmit,
@@ -308,6 +378,50 @@ fn rx_frame_and_metadata_are_one_atomic_owned_item() {
     assert_eq!(&output[3..], &[0xCC; 5]);
     assert_eq!(owner.rx_retire(view.token), Ok(()));
     assert_eq!(owner.rx_retire(view.token), Err(Error::State));
+}
+
+#[test]
+fn exact_rx_lanes_preserve_unrelated_ready_slot_without_disabling_ingress() {
+    let ingress = Ingress::new(18).unwrap();
+    let mut owner = AdapterOwner::new(18, &ingress).unwrap();
+    let link = owner.open_link(0, 1, 32).unwrap();
+    owner.try_set_rx_enabled(true).unwrap();
+    assert!(owner.rx_is_idle() && !owner.rx_is_quiescent());
+    let send = |locator, bytes: &[u8]| {
+        ingress.rx_publish(
+            link,
+            bytes,
+            RxMeta {
+                timestamp_us: 1,
+                sender_discriminator: locator,
+            },
+        )
+    };
+    let reserved = send(1, &[2, 3, 4]).unwrap();
+    let unrelated = send(2, &[5]).unwrap();
+    let mut byte = [0xAB];
+    assert_eq!(
+        owner.rx_claim_from(&mut byte, link, 3),
+        Err(Error::NotFound)
+    );
+    assert_eq!(byte, [0xAB]);
+    assert_eq!(
+        owner.rx_claim_except(&mut byte, (link, 1)).unwrap().token,
+        unrelated
+    );
+    assert_eq!(byte, [5]);
+    owner.rx_retire(unrelated).unwrap();
+    assert!(!owner.rx_is_idle());
+    let mut output = [0; 3];
+    assert_eq!(
+        owner.rx_claim_from(&mut output, link, 1).unwrap().token,
+        reserved
+    );
+    assert_eq!(output, [2, 3, 4]);
+    owner.rx_retire(reserved).unwrap();
+    assert!(owner.rx_is_idle() && !owner.rx_is_quiescent());
+    owner.try_set_rx_enabled(false).unwrap();
+    assert!(owner.rx_is_quiescent());
 }
 
 #[test]

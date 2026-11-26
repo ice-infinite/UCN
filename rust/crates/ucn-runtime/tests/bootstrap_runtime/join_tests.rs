@@ -34,6 +34,73 @@ struct Media {
     pending: usize,
     corrupt: bool,
 }
+#[test]
+fn product_boot_does_not_allow_unrecovered_or_blank_authority_storage() {
+    let domains = ProductBootDomains {
+        authority: AUTH,
+        binding: BIND,
+        session: SESSION,
+    };
+    let mut flash = Media {
+        slots: [AUTH, BIND, SESSION, BIND_REMOTE].map(flash::Flash::new),
+        pending: 0,
+        corrupt: false,
+    };
+    let absent = MediaOwner::uninit();
+    assert_eq!(
+        domains.check(&absent, ProductBootRole::Device),
+        Err(Error::State)
+    );
+    recover(&mut flash, |store, _| {
+        // Blank device binding/session are allowed for enrollment, but a blank
+        // authority cannot open a listener on behalf of the realm.
+        assert_eq!(domains.check(store, ProductBootRole::Device), Ok(()));
+        assert_eq!(
+            domains.check(store, ProductBootRole::Authority),
+            Err(Error::Access)
+        );
+        let swapped = ProductBootDomains {
+            authority: BIND,
+            ..domains
+        };
+        assert_eq!(
+            swapped.check(store, ProductBootRole::Device),
+            Err(Error::Config)
+        );
+        let ingress = Ingress::<144>::new(44).unwrap();
+        let mut adapter = Adapter::new(44, &ingress).unwrap();
+        let link = adapter.open_link(0, 2, 144).unwrap();
+        let gate = CallbackGate::new(45).unwrap();
+        let config = super::config(&gate, link, 10);
+        let other_ingress = Ingress::<144>::new(43).unwrap();
+        let mut unopened = Adapter::new(43, &other_ingress).unwrap();
+        let meta = RxMeta {
+            timestamp_us: 10,
+            sender_discriminator: 77,
+        };
+        assert!(
+            domains
+                .arm_device(store, &mut unopened, config, 10)
+                .is_err()
+        );
+        assert!(unopened.rx_is_quiescent());
+        assert_eq!(
+            swapped.arm_device(store, &mut adapter, config, 10),
+            Err(Error::Config)
+        );
+        assert_eq!(ingress.rx_publish(link, &[0x60], meta), Err(Error::State));
+        domains.arm_device(store, &mut adapter, config, 10).unwrap();
+        assert!(ingress.rx_publish(link, &[0x60], meta).is_ok());
+    });
+    // A nonzero witness ahead of every valid slot is not factory-empty.
+    flash.slots[0].witness = 1;
+    recover_to(&mut flash, Lifecycle::Fault, |store, _| {
+        assert_eq!(
+            domains.check(store, ProductBootRole::Device),
+            Err(Error::State)
+        );
+    });
+}
 impl Media {
     fn index(d: DomainKey) -> usize {
         [AUTH, BIND, SESSION, BIND_REMOTE]
@@ -99,6 +166,13 @@ fn media(callback: impl FnOnce(&mut MediaOwner<'_>, &mut Media)) {
     recover(&mut f, callback);
 }
 fn recover(f: &mut Media, callback: impl FnOnce(&mut MediaOwner<'_>, &mut Media)) {
+    recover_to(f, Lifecycle::Ready, callback);
+}
+fn recover_to(
+    f: &mut Media,
+    expected: Lifecycle,
+    callback: impl FnOnce(&mut MediaOwner<'_>, &mut Media),
+) {
     let gate = ProviderGate::new();
     let entries = [
         (AUTH, AUTHORITY_SCHEMA_ID),
@@ -143,11 +217,11 @@ fn recover(f: &mut Media, callback: impl FnOnce(&mut MediaOwner<'_>, &mut Media)
     p.start_recovery().unwrap();
     for _ in 0..128 {
         p.step(f, 1, 1).unwrap();
-        if p.lifecycle() == Lifecycle::Ready {
+        if matches!(p.lifecycle(), Lifecycle::Ready | Lifecycle::Fault) {
             break;
         }
     }
-    assert_eq!(p.lifecycle(), Lifecycle::Ready);
+    assert_eq!(p.lifecycle(), expected);
     callback(&mut p, f);
 }
 fn identity<'a>(gate: &'a CallbackGate, domains: &'a [DomainKey]) -> IdentityOwner<'a, 1> {
@@ -1115,6 +1189,9 @@ fn exercise_join_buffer<const B: usize>(failure: Failure) {
 #[cfg(feature = "capability-control")]
 #[path = "capability_join.rs"]
 mod capability_join;
+#[cfg(feature = "capability-control")]
+#[path = "mixed_capability.rs"]
+mod mixed_capability;
 #[test]
 fn real_offer_commit_final_reload_and_independent_sessions() {
     exercise_join(Failure::None);

@@ -12,8 +12,10 @@
    因此交接不能销毁它的重答缓存或物理Token。
 2. 两端Session耐久高水位不同后，以双方新的身份签名约定共同后继，不回退任何一端历史。
 
-C/Rust同步精确Record/片Codec，三方Oracle逐字节比较。实际Identity、Foundation、
-Security、Adapter及Capability的组合Root在Rust；**C自动Root和跨语言Runtime互通未完成**。
+C/Rust同步精确Record/片Codec，三方Oracle逐字节比较。本篇原始切片的Identity、Foundation、
+Security、Adapter及Capability组合Root在Rust。后续[互通切片03](../../../00-项目管理/13-C-Rust动态接入软件互通实施计划.md)
+已经通过真实混合JOIN后的Reauth、后继Capability和重复耐久分歧恢复（Host范围）；
+它不覆盖同一Native Pub/Sub Root的跨语言自动交接，也不修改下文Wire合同。
 本篇不是外审GO、全协议完成、实机或生产放行。MCU-first、固定容量、非阻塞、Host无
 特权原则不变；Obsidian旧笔记只用于原则核对，不覆盖当前源码。
 
@@ -199,5 +201,5 @@ Host测得128 B实例：Reauth-only 2304 B；同时编译Capability-control时68
 普通静态跳代、双签名任一损坏、本端历史错误、future start均另作反例。
 
 详见[逐项与整体自审报告](../../../08-实现与验证/版本演进/UCN_V6S_RUST_SW_02_Reauth能力交接与耐久分歧恢复自审报告.md)。
-仍待多Peer共享Root、C自动Root/跨语言运行时互通、动态Route/Flow，以及独立外审。
+本篇原始切片之后的实现与回归，以[跨语言实施计划](../../../00-项目管理/13-C-Rust动态接入软件互通实施计划.md)的分层状态为准；本篇不作多Peer、动态Route/Flow或独立外审签字推断。
 真实Flash原子性/掉电、物理Witness、生产密码及六板实测仍未证明，本轮不操作硬件。

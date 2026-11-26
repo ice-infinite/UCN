@@ -774,6 +774,48 @@ fn explicit_pending_session_acl_replaces_default_instead_of_union() {
     );
 }
 
+#[test]
+fn static_active_session_is_not_a_staged_repair_target() {
+    let candidate = candidate(
+        SecurityLevel::Authenticated,
+        HopProfile::H0,
+        SuiteId::OriginHmacSha256_128,
+        [0x91; 16],
+        [0x92; 16],
+    );
+    let first = AclRule {
+        peer_principal: candidate.peer.principal,
+        peer_binding_generation: candidate.peer.generation,
+        context_fingerprint: candidate.origin_fingerprint,
+        service: ServiceId::new(1).unwrap(),
+        protocol_opcode: 0,
+        direction: AccessDirection::Outbound,
+    };
+    let second = AclRule {
+        service: ServiceId::new(2).unwrap(),
+        ..first
+    };
+    let before = Box::leak(Box::new([first, second]));
+    let (mut security, session, facts, _, _, _) =
+        activate_candidate_policy(candidate, 0, Some(&before[..1]), None);
+    let req = AccessRequest {
+        service: second.service,
+        ..access(session, second.direction, 0, second.context_fingerprint)
+    };
+    assert_eq!(security.authorize(req, facts), Err(Error::Access));
+    assert_eq!(
+        security.repair_staged_data_acl(session, session, second.service, before, facts),
+        Err(Error::State)
+    );
+    assert_eq!(security.authorize(req, facts), Err(Error::Access));
+    security.fence(session).unwrap();
+    assert_eq!(
+        security.repair_staged_data_acl(session, session, second.service, before, facts),
+        Err(Error::State)
+    );
+    assert_ne!(security.authorize(req, facts), Ok(()));
+}
+
 fn bytes(hex: &str) -> Vec<u8> {
     assert_eq!(hex.len() % 2, 0);
     hex.as_bytes()

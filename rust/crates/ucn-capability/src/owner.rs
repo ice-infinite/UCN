@@ -92,6 +92,29 @@ pub struct CapabilityOwner<const PEERS: usize> {
     peers: [PeerSlot; PEERS],
 }
 
+/// Preflighted replacement holding a unique cache borrow; dropping it writes nothing.
+pub struct CapabilityReplacement<'a, const PEERS: usize> {
+    owner: &'a mut CapabilityOwner<PEERS>,
+    slot: usize,
+    value: CachedPeerCapability,
+}
+impl<const PEERS: usize> CapabilityReplacement<'_, PEERS> {
+    /// Current authenticated successor used for Coordinator preflight.
+    #[must_use]
+    pub const fn reference(&self) -> PeerCapabilityRef {
+        self.value.peer_ref
+    }
+
+    /// Publish exactly the reserved original slot after the Coordinator commits its other Owners.
+    pub fn publish(self) {
+        self.owner.peers[self.slot] = PeerSlot {
+            occupied: true,
+            revoked: false,
+            value: Some(self.value),
+        };
+    }
+}
+
 /// Nano Profile：2 个认证 Peer Capability。
 pub type NanoCapabilityOwner = CapabilityOwner<2>;
 /// Lite Profile：8 个认证 Peer Capability。
@@ -254,6 +277,126 @@ impl<const PEERS: usize> CapabilityOwner<PEERS> {
     ) -> Result<PeerCapabilityRef> {
         record.validate()?;
         let next = self.peer_ref(authenticated, now_us)?;
+        let slot = self.replacement_slot(previous, next)?;
+        let digest = capability_digest(record)?;
+        let value = self.make_cached(next, record, digest, authenticated, now_us)?;
+        CapabilityReplacement {
+            owner: self,
+            slot,
+            value,
+        }
+        .publish();
+        Ok(next)
+    }
+
+    /// Stage a successor cached by an actual authenticated exchange; preserve its original deadlines.
+    /// # Errors
+    /// Wrong predecessor/current Security, incompatible local record/leases, or expired cache.
+    pub fn stage_cached_successor<const SRC: usize>(
+        &mut self,
+        previous: PeerCapabilityRef,
+        source: &CapabilityOwner<SRC>,
+        authenticated: AuthenticatedPeerView,
+        now_us: u64,
+    ) -> Result<CapabilityReplacement<'_, PEERS>> {
+        let value = self.cached_import(source, authenticated, self.local_record, now_us)?;
+        let slot = self.replacement_slot(previous, value.peer_ref)?;
+        Ok(CapabilityReplacement {
+            owner: self,
+            slot,
+            value,
+        })
+    }
+
+    /// Native Coordinator import for its exact already-validated physical lane.
+    /// Only the local Link generation may differ from the pinned product record.
+    /// # Errors
+    /// A different Link slot, regressing generation, policy, peer, or stale authenticated cache.
+    #[doc(hidden)]
+    pub fn stage_native_cached_successor<const SRC: usize>(
+        &mut self,
+        previous: PeerCapabilityRef,
+        source: &CapabilityOwner<SRC>,
+        authenticated: AuthenticatedPeerView,
+        now_us: u64,
+    ) -> Result<CapabilityReplacement<'_, PEERS>> {
+        let mut local = self.local_record;
+        local.link.link_instance_generation = authenticated.ingress_link_generation().get();
+        let value = self.cached_import(source, authenticated, local, now_us)?;
+        if value.peer_ref.ingress_link_id != previous.ingress_link_id
+            || value.peer_ref.ingress_link_generation < previous.ingress_link_generation
+        {
+            return Err(Error::State);
+        }
+        let slot = self.replacement_slot(previous, value.peer_ref)?;
+        Ok(CapabilityReplacement {
+            owner: self,
+            slot,
+            value,
+        })
+    }
+
+    /// Seed an empty peer registration from an already admitted cache without restarting its leases.
+    /// # Errors
+    /// Incompatible local configuration, expired authentication, duplicate peer or full Owner.
+    pub fn seed_cached_peer<const SRC: usize>(
+        &mut self,
+        source: &CapabilityOwner<SRC>,
+        authenticated: AuthenticatedPeerView,
+        now_us: u64,
+    ) -> Result<PeerCapabilityRef> {
+        let value = self.cached_import(source, authenticated, self.local_record, now_us)?;
+        if self.peers.iter().filter_map(|p| p.value).any(|old| {
+            old.peer_ref.principal == value.peer_ref.principal
+                || old.peer_ref.binding.address == value.peer_ref.binding.address
+        }) {
+            return Err(Error::Replay);
+        }
+        let slot = self
+            .peers
+            .iter()
+            .position(|p| !p.occupied)
+            .ok_or(Error::NoSpace)?;
+        let reference = value.peer_ref;
+        CapabilityReplacement {
+            owner: self,
+            slot,
+            value,
+        }
+        .publish();
+        Ok(reference)
+    }
+
+    fn cached_import<const SRC: usize>(
+        &self,
+        source: &CapabilityOwner<SRC>,
+        authenticated: AuthenticatedPeerView,
+        local: CapabilityRecord,
+        now_us: u64,
+    ) -> Result<CachedPeerCapability> {
+        if local != source.local_record
+            || self.capability_lease_us != source.capability_lease_us
+            || self.discovery_lease_us != source.discovery_lease_us
+        {
+            return Err(Error::Config);
+        }
+        let next = self.peer_ref(authenticated, now_us)?;
+        let value = source.peer_get(next, now_us)?;
+        if value
+            .capability_deadline_us
+            .max(value.discovery_deadline_us)
+            > authenticated.expires_at_us()
+        {
+            return Err(Error::Security);
+        }
+        Ok(value)
+    }
+
+    fn replacement_slot(
+        &self,
+        previous: PeerCapabilityRef,
+        next: PeerCapabilityRef,
+    ) -> Result<usize> {
         let slot = self
             .peers
             .iter()
@@ -275,14 +418,7 @@ impl<const PEERS: usize> CapabilityOwner<PEERS> {
         {
             return Err(Error::Replay);
         }
-        let digest = capability_digest(record)?;
-        let value = self.make_cached(next, record, digest, authenticated, now_us)?;
-        self.peers[slot] = PeerSlot {
-            occupied: true,
-            revoked: false,
-            value: Some(value),
-        };
-        Ok(next)
+        Ok(slot)
     }
 
     /// 从稳定引用重新解析当前 live 能力；过期历史不可读取为有效能力。

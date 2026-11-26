@@ -9,7 +9,7 @@ pub use native_backend::NativeSessionBackend;
 #[cfg(feature = "native-routed")]
 mod native_routed;
 #[cfg(feature = "native-routed")]
-pub use native_routed::{NativeRoutedBackend, NativeRoutedResources, RoutedNativeEndpoint};
+pub use native_routed::*;
 #[cfg(any(
     feature = "journal-runtime",
     feature = "source-runtime",
@@ -44,6 +44,10 @@ pub use bootstrap_wire::*;
 mod bootstrap_runtime;
 #[cfg(feature = "bootstrap-runtime")]
 pub use bootstrap_runtime::*;
+#[cfg(feature = "bootstrap-join")]
+mod product_boot;
+#[cfg(feature = "bootstrap-join")]
+pub use product_boot::{ProductBootDomains, ProductBootRole};
 #[cfg(feature = "parent-control")]
 mod parent_control;
 #[cfg(feature = "parent-control")]

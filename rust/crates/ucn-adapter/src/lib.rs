@@ -6,6 +6,8 @@
 //! [`AdapterOwner`] 只能通过 `&mut self` 改写协议状态。Driver 只持有共享的
 //! [`AdapterEventIngress`]，因此可以同步或异步发布完成事实，却无法递归调用 Owner 控制 API。
 
+pub mod product_uart;
+
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, Ordering};
 
 use ucn_types::{Error, Result};
@@ -454,6 +456,11 @@ impl<const LINKS: usize, const TX_SLOTS: usize, const RX_SLOTS: usize, const FRA
         if !self.rx_enabled.load(Ordering::Acquire) {
             return Err(Error::State);
         }
+        // An idle reopen can take this same gate after the preliminary Link check.
+        // Revalidate the exact handle before allocating any RX on its old generation.
+        if !link_ingress.matches(link) {
+            return Err(Error::NotFound);
+        }
         let start = usize::try_from(self.rx_cursor.load(Ordering::Relaxed))
             .map_err(|_| Error::Config)?
             % RX_SLOTS;
@@ -817,8 +824,14 @@ impl<'a, const LINKS: usize, const TX_SLOTS: usize, const RX_SLOTS: usize, const
     /// 接纳已禁用且无待处理/已claim RX，不代表TX或产品整体静止。
     #[must_use]
     pub fn rx_is_quiescent(&self) -> bool {
-        !self.ingress.rx_enabled.load(Ordering::Acquire)
-            && !self.ingress.rx_allocating.load(Ordering::Acquire)
+        !self.ingress.rx_enabled.load(Ordering::Acquire) && self.rx_is_idle()
+    }
+
+    /// No allocated or pending RX item at this observation, even while ingress is enabled.
+    /// This is not a stop barrier: the next Driver event can still arrive.
+    #[must_use]
+    pub fn rx_is_idle(&self) -> bool {
+        !self.ingress.rx_allocating.load(Ordering::Acquire)
             && self
                 .ingress
                 .rx
@@ -978,17 +991,112 @@ impl<'a, const LINKS: usize, const TX_SLOTS: usize, const RX_SLOTS: usize, const
     /// 无 Ready 帧返回 [`Error::NotFound`]；输出不足返回 [`Error::NoSpace`] 且输出与槽位均不变；
     /// 过期 Link 事实被安全丢弃并返回 [`Error::NotFound`]。
     pub fn rx_claim(&mut self, output: &mut [u8]) -> Result<RxView> {
+        self.rx_claim_where::<0>(output, |_, _| true)
+    }
+
+    /// Claim only the exact live physical peer. Unrelated slots remain ready.
+    /// # Errors
+    /// Stale Link, invalid discriminator, or the same errors as `rx_claim`.
+    pub fn rx_claim_from(
+        &mut self,
+        output: &mut [u8],
+        link: LinkHandle,
+        discriminator: u32,
+    ) -> Result<RxView> {
+        self.validate_live_link(link)?;
+        if discriminator == 0 {
+            return Err(Error::Argument);
+        }
+        self.rx_claim_where::<0>(output, |peer, _| peer == (link, discriminator))
+    }
+
+    /// Discard at most one queued frame from this exact peer of a current Link.
+    /// Unlike receive, retirement can use a fenced Link and never copies or delivers bytes.
+    /// # Errors
+    /// A foreign/stale Link or a zero discriminator cannot retire any frame.
+    #[doc(hidden)]
+    pub fn rx_discard_from(&mut self, link: LinkHandle, discriminator: u32) -> Result<bool> {
+        self.validate_current_link(link)?;
+        if discriminator == 0 {
+            return Err(Error::Argument);
+        }
+        for (index, slot) in self.ingress.rx.iter().enumerate() {
+            if slot.state.load(Ordering::Acquire) != RX_READY
+                || slot.sender_discriminator.load(Ordering::Relaxed) != discriminator
+            {
+                continue;
+            }
+            let token = self.rx_token_at(index)?;
+            if token.link_slot == link.slot
+                && token.link_handle_generation == link.handle_generation
+                && token.link_instance_generation == link.link_instance_generation
+                && slot
+                    .state
+                    .compare_exchange(RX_READY, RX_FREE, Ordering::Release, Ordering::Relaxed)
+                    .is_ok()
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Claim the next packet outside an exact peer's exclusive control lane.
+    /// # Errors
+    /// Same as `rx_claim`. The excluded peer is never removed on this visit.
+    pub fn rx_claim_except(
+        &mut self,
+        output: &mut [u8],
+        excluded: (LinkHandle, u32),
+    ) -> Result<RxView> {
+        self.rx_claim_where::<0>(output, |peer, _| peer != excluded)
+    }
+
+    /// Claim a matching READY record. At most 33 raw bytes are passed as a demux hint.
+    /// Unmatched records, output bytes, and the cursor are unchanged.
+    /// # Errors
+    /// As in `rx_claim`; a too-small output does not remove the matching record.
+    pub fn rx_claim_prefix(
+        &mut self,
+        output: &mut [u8],
+        matches: impl Fn((LinkHandle, u32), &[u8]) -> bool,
+    ) -> Result<RxView> {
+        self.rx_claim_where::<33>(output, matches)
+    }
+
+    fn rx_claim_where<const PREFIX: usize>(
+        &mut self,
+        output: &mut [u8],
+        matches: impl Fn((LinkHandle, u32), &[u8]) -> bool,
+    ) -> Result<RxView> {
         for offset in 0..RX_SLOTS {
             let index = (self.rx_claim_cursor + offset) % RX_SLOTS;
             let slot = &self.ingress.rx[index];
             if slot.state.load(Ordering::Acquire) != RX_READY {
                 continue;
             }
+            // The Owner is the only reader that can claim/recycle a READY slot.
+            let token = self.rx_token_at(index)?;
+            let link = LinkHandle {
+                adapter_instance: self.adapter_instance,
+                slot: token.link_slot,
+                handle_generation: token.link_handle_generation,
+                link_instance_generation: token.link_instance_generation,
+            };
+            let discriminator = slot.sender_discriminator.load(Ordering::Relaxed);
             let frame_bytes = usize::try_from(slot.frame_bytes.load(Ordering::Relaxed))
                 .map_err(|_| Error::Malformed)?;
             if frame_bytes == 0 || frame_bytes > FRAME_BYTES {
                 slot.state.store(RX_EXHAUSTED, Ordering::Release);
                 return Err(Error::Malformed);
+            }
+            let n = frame_bytes.min(PREFIX);
+            let mut raw = [0; PREFIX];
+            for (out, byte) in raw[..n].iter_mut().zip(&slot.frame) {
+                *out = byte.load(Ordering::Relaxed);
+            }
+            if !matches((link, discriminator), &raw[..n]) {
+                continue;
             }
             if output.len() < frame_bytes {
                 return Err(Error::NoSpace);
@@ -1000,13 +1108,6 @@ impl<'a, const LINKS: usize, const TX_SLOTS: usize, const RX_SLOTS: usize, const
             {
                 continue;
             }
-            let token = self.rx_token_at(index)?;
-            let link = LinkHandle {
-                adapter_instance: self.adapter_instance,
-                slot: token.link_slot,
-                handle_generation: token.link_handle_generation,
-                link_instance_generation: token.link_instance_generation,
-            };
             if self.validate_live_link(link).is_err() {
                 slot.state.store(RX_FREE, Ordering::Release);
                 return Err(Error::NotFound);
@@ -1025,7 +1126,7 @@ impl<'a, const LINKS: usize, const TX_SLOTS: usize, const RX_SLOTS: usize, const
                 frame_bytes,
                 meta: RxMeta {
                     timestamp_us,
-                    sender_discriminator: slot.sender_discriminator.load(Ordering::Relaxed),
+                    sender_discriminator: discriminator,
                 },
                 link,
             });
@@ -1045,6 +1146,31 @@ impl<'a, const LINKS: usize, const TX_SLOTS: usize, const RX_SLOTS: usize, const
             .compare_exchange(RX_CLAIMED, RX_FREE, Ordering::Release, Ordering::Relaxed)
             .map_err(|_| Error::State)?;
         Ok(())
+    }
+
+    /// Reopen a Link only when all old Adapter obligations have already retired.
+    /// The RX publication gate makes the idle check and generation change indivisible;
+    /// it does not reset RX admission or treat reopen as TX completion.
+    ///
+    /// # Errors
+    /// A pending RX/TX holder, concurrent publisher, or invalid Link/MTU rejects.
+    pub fn reopen_idle_link(
+        &mut self,
+        current: LinkHandle,
+        new_instance_generation: u32,
+        mtu: usize,
+    ) -> Result<LinkHandle> {
+        let ingress = self.ingress;
+        let _allocation = AtomicGuard::acquire(&ingress.rx_allocating)?;
+        if !self.tx_is_quiescent()
+            || !ingress
+                .rx
+                .iter()
+                .all(|slot| slot.state.load(Ordering::Acquire) == RX_FREE)
+        {
+            return Err(Error::State);
+        }
+        self.reopen_link(current, new_instance_generation, mtu)
     }
 
     /// 用严格更大的物理实例代际重新打开 Link。

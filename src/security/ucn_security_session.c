@@ -1085,6 +1085,65 @@ static bool borrowed_output_disjoint_locked(const ucn_i_security_owner_t *owner,
     }
     return true;
 }
+#if UCN_FEATURE_NATIVE_DYNAMIC_ENABLED
+ucn_result_t ucn_i_security_repair_staged_session_acl(ucn_i_security_owner_t *owner,
+    const ucn_i_security_handle_t *predecessor, const ucn_i_security_handle_t *successor,
+    const ucn_i_security_acl_rule_t *rules, uint16_t count, uint16_t service, uint64_t now)
+{
+    ucn_i_callback_claim_t claim;
+    ucn_i_security_slot_t *slot;
+    const ucn_i_security_slot_t *old;
+    const ucn_i_security_candidate_t *candidate;
+    bool active;
+    ucn_result_t result;
+    uint16_t old_index, index, i, j, prefix;
+    size_t bytes = count * sizeof(*rules);
+    if (!owner || !predecessor || !successor || !rules || !count ||
+        count > UCN_I_SECURITY_SESSION_ACL_MAX || !service || service == UINT16_MAX || !now ||
+        ucn_i_ranges_overlap(owner, sizeof(*owner), rules, bytes)) { return UCN_ERR_ARGUMENT; }
+    if (!owner_valid(owner)) { return UCN_ERR_STATE; }
+    result = ucn_i_callback_gate_view(owner->provider_gate, &active, &claim);
+    if (result != UCN_OK || active) { return result == UCN_OK ? UCN_ERR_STATE : result; }
+    result = owner_lock(owner); if (result != UCN_OK) { return result; }
+    result = UCN_ERR_STATE;
+    if (owner->callback_active || !handle_matches(owner, predecessor, &old_index) ||
+        !handle_matches(owner, successor, &index)) { goto done; }
+    old = &owner->sessions[old_index];
+    slot = &owner->sessions[index];
+    candidate = &slot->candidate;
+    if (old->phase != UCN_I_SECURITY_SESSION_FENCED ||
+        slot->phase != UCN_I_SECURITY_SESSION_ACTIVE || !slot->session_acl ||
+        old->candidate.session_generation >= candidate->session_generation ||
+        memcmp(&old->candidate.local, &candidate->local, sizeof(candidate->local)) != 0 ||
+        memcmp(&old->candidate.peer, &candidate->peer, sizeof(candidate->peer)) != 0 ||
+        old->candidate.link_generation != candidate->link_generation ||
+        candidate->hop_profile != UCN_I_HOP_PROFILE_H1 || now >= candidate->expires_at_us ||
+        now >= slot->durability.absolute_deadline_us) { goto done; }
+    result = UCN_ERR_ARGUMENT;
+    prefix = slot->session_acl_count;
+    if (!prefix || count <= prefix || !borrowed_output_disjoint_locked(owner, rules, bytes) ||
+        memcmp(rules, slot->session_acl, prefix * sizeof(*rules)) != 0) { goto done; }
+    for (i = prefix; i < count; ++i) {
+        const ucn_i_security_acl_rule_t *rule = &rules[i];
+        if (!acl_rule_valid(rule) || rule->service_id != service || rule->protocol_opcode != 0U ||
+            rule->peer_binding_generation != candidate->peer.binding_generation ||
+            memcmp(rule->peer_principal, candidate->peer.principal, UCN_I_SECURITY_PRINCIPAL_BYTES) != 0 ||
+            (memcmp(rule->context_fingerprint, candidate->origin_fingerprint, UCN_I_SECURITY_FINGERPRINT_BYTES) != 0 &&
+             memcmp(rule->context_fingerprint, candidate->hop_fingerprint, UCN_I_SECURITY_FINGERPRINT_BYTES) != 0)) {
+            goto done;
+        }
+        for (j = 0U; j < i; ++j) {
+            if (memcmp(rule, &rules[j], sizeof(*rule)) == 0) { goto done; }
+        }
+    }
+    slot->session_acl = rules;
+    slot->session_acl_count = count;
+    result = UCN_OK;
+done:
+    owner_unlock(owner);
+    return result;
+}
+#endif
 ucn_result_t ucn_i_security_borrowed_output_check(ucn_i_security_owner_t *owner,
     const void *output, size_t bytes)
 {
@@ -1132,6 +1191,10 @@ ucn_result_t ucn_i_security_requirement_get(
     result = owner_lock(owner);
     if (result != UCN_OK) {
         return result;
+    }
+    if (!borrowed_output_disjoint_locked(owner, requirement_out, sizeof(*requirement_out))) {
+        owner_unlock(owner);
+        return UCN_ERR_ARGUMENT;
     }
     if (owner->callback_active != 0U ||
         !handle_matches(owner, &handle, &slot_index)) {
@@ -1418,7 +1481,8 @@ ucn_result_t ucn_i_security_authorize(
     }
     result = owner_lock(owner);
     if (result != UCN_OK) {
-        return result;
+        /* ACCESS denotes a locked ACL decision, never a product lock failure. */
+        return result == UCN_ERR_ACCESS ? UCN_ERR_STATE : result;
     }
     if (owner->callback_active != 0U ||
         !handle_matches(owner, &request->session, &slot_index)) {
@@ -5252,6 +5316,10 @@ ucn_result_t ucn_i_security_session_get(
     result = owner_lock(owner);
     if (result != UCN_OK) {
         return result;
+    }
+    if (!borrowed_output_disjoint_locked(owner, view_out, sizeof(*view_out))) {
+        owner_unlock(owner);
+        return UCN_ERR_ARGUMENT;
     }
     if (owner->callback_active != 0U ||
         !handle_matches(owner, &handle, &slot_index)) {

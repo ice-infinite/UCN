@@ -23,6 +23,8 @@ use ucn_types::{
 use ucn_wire::CommonHeader;
 #[cfg(feature = "route-data-runtime")]
 mod data;
+#[cfg(feature = "native-routed")]
+pub(crate) use data::NativeLineage;
 #[cfg(feature = "route-data-runtime")]
 pub use data::*;
 
@@ -307,6 +309,7 @@ impl<'g, const P: usize, const Q: usize, const B: usize> RouteRuntime<'g, P, Q, 
             discriminator,
             now,
             None,
+            false,
         )?;
         let slot = self
             .peers
@@ -345,8 +348,19 @@ impl<'g, const P: usize, const Q: usize, const B: usize> RouteRuntime<'g, P, Q, 
         discriminator: u32,
         now: u64,
         replacing: Option<usize>,
+        native: bool,
     ) -> Result<RegisteredNeighbor> {
         self.clock(now)?;
+        let mut pinned_local = capabilities.local().0;
+        if native {
+            // Only the trusted Native scope permits a per-Link generation change.
+            // Every other local capability field stays pinned to the Root's policy.
+            pinned_local.link.link_instance_generation = self
+                .local_capability
+                .ok_or(Error::State)?
+                .link
+                .link_instance_generation;
+        }
         if !core::ptr::eq(identity.callback_gate(), self.gate)
             || !core::ptr::eq(security.callback_gate(), self.gate)
             || security.realm() != self.config.realm
@@ -356,9 +370,7 @@ impl<'g, const P: usize, const Q: usize, const B: usize> RouteRuntime<'g, P, Q, 
             || peer.link.instance_generation() != peer.facts.link_generation.get()
             || capabilities.local().0.link.link_instance_generation
                 != peer.link.instance_generation()
-            || self
-                .local_capability
-                .is_some_and(|v| v != capabilities.local().0)
+            || self.local_capability.is_some_and(|v| v != pinned_local)
         {
             return Err(Error::Config);
         }

@@ -30,6 +30,8 @@ typedef struct ucn_i_native_capability {
     uint32_t magic, operation_id;
     ucn_i_native_capability_config_t config;
     uint64_t now_us, retry_at_us, tx_transaction[2], rx_base, rx_highest_end;
+    /* Nonzero only while an authenticated Record occupies the private slot. */
+    uint64_t advertise_received_us, advertise_retry_us;
     ucn_i_native_join_current_t parents;
     ucn_i_security_current_facts_t facts;
     ucn_i_security_session_view_t session_view;

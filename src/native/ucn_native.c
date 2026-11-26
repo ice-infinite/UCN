@@ -1,4 +1,5 @@
 #include "ucn/ucn_native_backend.h"
+#include "native/ucn_native_service.h"
 #include "internal/ucn_stack.h"
 #include <string.h>
 
@@ -65,7 +66,7 @@ struct ucn_native {
     union {
         struct { ucn_native_sample_t sample; uint8_t payload[UCN_NATIVE_PAYLOAD_BYTES]; } app;
         struct { ucn_native_backend_message_t message; uint8_t payload[UCN_NATIVE_PAYLOAD_BYTES]; } rx;
-        struct { ucn_target_t target; ucn_send_options_t options; ucn_native_target_t native_target; } send;
+        struct { ucn_target_t target; ucn_send_options_t options; ucn_native_target_t native_target; uint16_t slot; } send;
         struct { ucn_step_budget_t budget; ucn_step_result_t result; } core;
     } work;
 };
@@ -140,8 +141,8 @@ ucn_result_t ucn_native_backend_lifecycle_range(ucn_native_t *n,
 }
 static bool target_peer(ucn_native_target_t target, ucn_native_source_t source)
 { return target.address == source.address && target.binding_generation == source.binding_generation; }
-ucn_result_t ucn_native_backend_check_binding(ucn_native_t *n,
-    const ucn_native_backend_t *backend)
+static ucn_result_t check_binding(ucn_native_t *n,
+    const ucn_native_backend_t *backend,bool require_running)
 {
     ucn_result_t r;
     if (backend == NULL) { return UCN_ERR_ARGUMENT; }
@@ -149,17 +150,38 @@ ucn_result_t ucn_native_backend_check_binding(ucn_native_t *n,
     if (r != UCN_OK) { return r; }
     if (n->backend != backend || n->backend_context != backend->context ||
         n->backend_context_bytes != backend->context_bytes ||
-        n->stepping || n->dispatching || n->in_callback) { return leave(n, UCN_ERR_STATE); }
+        n->stepping || n->dispatching || n->in_callback ||
+        (require_running && (!n->running || n->stopping))) { return leave(n, UCN_ERR_STATE); }
     return leave(n, UCN_OK);
 }
+ucn_result_t ucn_native_backend_check_binding(ucn_native_t *n,const ucn_native_backend_t *backend)
+{ return check_binding(n,backend,false); }
+ucn_result_t ucn_native_backend_running(ucn_native_t *n,const ucn_native_backend_t *backend)
+{ return check_binding(n,backend,true); }
+ucn_result_t ucn_native_backend_command_order(ucn_native_t *n,const uint8_t *payload,uint32_t *out)
+{
+    uint16_t i; ucn_result_t r;
+    if (!external_output(n,out,sizeof(*out))) { return UCN_ERR_ARGUMENT; }
+    r=enter(n); if (r!=UCN_OK) { return r; }
+    if (!n->backend || !n->lifecycle || !n->running || n->stopping || n->dispatching || n->in_callback) {
+        return leave(n,UCN_ERR_STATE);
+    }
+    if (!payload && !n->stepping) { *out=n->command_order; return leave(n,UCN_OK); }
+    if (payload && n->stepping && (i=n->work.send.slot)<UCN_NATIVE_CAPACITY &&
+        n->commands[i].valid && n->commands[i].payload==payload) {
+        *out=n->commands[i].order; return leave(n,UCN_OK);
+    }
+    return leave(n,UCN_ERR_STATE);
+}
 /* Validate the complete operation before touching any source, event or command. */
-static ucn_result_t peer_check(const ucn_native_t *n, const ucn_native_source_t *source, const ucn_native_scope_t *scope)
+static ucn_result_t peer_check(const ucn_native_t *n, uint16_t service, const ucn_native_source_t *source, const ucn_native_scope_t *scope)
 {
     uint16_t ch, i; bool source_address = false, exact_source = false, target = false;
     if (!scope->instance || !scope->generation || scope->reserved_zero || !source->address || !source->binding_generation) { return UCN_ERR_ARGUMENT; }
     if (n->backend == NULL || n->lifecycle == NULL || n->stepping || n->dispatching || n->in_callback) { return UCN_ERR_STATE; }
     for (ch = 0U; ch < n->channel_count; ++ch) {
         const ucn_native_channel_t *c = &n->channels[ch];
+        if (service && c->service_id != service) { continue; }
         for (i = 0U; i < c->source_count; ++i) {
             if (c->sources[i].address == source->address && c->sources[i].binding_generation == source->binding_generation) { source_address = true; }
             if (source_equal(c->sources[i], *source)) {
@@ -178,61 +200,71 @@ static ucn_result_t peer_check(const ucn_native_t *n, const ucn_native_source_t 
     }
     return (exact_source || (!source_address && target)) ? UCN_OK : UCN_ERR_NOT_FOUND;
 }
-static bool peer_newer(const ucn_native_t *n, const ucn_native_source_t *source, uint32_t generation)
+static bool peer_newer(const ucn_native_t *n, uint16_t service, const ucn_native_source_t *source, uint32_t generation)
 {
     uint16_t ch, i;
     for (ch = 0U; ch < n->channel_count; ++ch) {
+        if (service && n->channels[ch].service_id != service) { continue; }
         for (i = 0U; i < n->channels[ch].source_count; ++i) {
             if (source_equal(n->channels[ch].sources[i], *source) && n->lifecycle->source[ch][i].generation > generation) { return true; }
         }
     }
     return false;
 }
-ucn_result_t ucn_native_backend_retire_peer(ucn_native_t *n, ucn_native_source_t source, ucn_native_scope_t scope)
+static UCN_I_STACK_PHASE void retire_channel(ucn_native_t *n,uint16_t ch,
+    ucn_native_source_t source,ucn_native_scope_t scope,bool newer)
 {
-    uint16_t ch, i, j; bool newer; ucn_result_t r = enter(n); if (r != UCN_OK) { return r; }
-    r = peer_check(n, &source, &scope); if (r != UCN_OK) { return leave(n, r); }
-    newer = peer_newer(n, &source, scope.generation);
-    for (ch = 0U; ch < n->channel_count; ++ch) {
-        const ucn_native_channel_t *c = &n->channels[ch];
-        for (i = 0U; i < c->source_count; ++i) {
-            if (source_equal(c->sources[i], source)) {
-                if (n->lifecycle->source[ch][i].generation <= scope.generation) {
-                    n->lifecycle->source[ch][i] = scope; n->lifecycle->retired_source[ch][i] = 1U;
-                }
-                for (j = 0U; j < UCN_NATIVE_CAPACITY; ++j) {
-                    event_t *e = &n->events[j];
-                    if (e->valid && e->channel == ch && e->source == i && scope_equal(e->scope, scope)) { e->valid = 0U; }
-                }
+    uint16_t i,j;
+    const ucn_native_channel_t *c = &n->channels[ch];
+    for (i = 0U; i < c->source_count; ++i) {
+        if (source_equal(c->sources[i], source)) {
+            if (n->lifecycle->source[ch][i].generation <= scope.generation) {
+                n->lifecycle->source[ch][i] = scope; n->lifecycle->retired_source[ch][i] = 1U;
             }
-        }
-        for (i = 0U; i < c->target_count; ++i) {
-            ucn_native_scope_t *prior = &n->lifecycle->retired_target[ch][i];
-            if (!target_peer(c->targets[i], source) || newer || prior->generation >= scope.generation) { continue; }
-            *prior = scope;
             for (j = 0U; j < UCN_NATIVE_CAPACITY; ++j) {
-                const command_t *cmd = &n->commands[j];
-                uint16_t bit = cmd->unicast ? 0U : i;
-                if (cmd->valid && cmd->channel == ch && cmd->next_target <= bit &&
-                    (!cmd->unicast || target_peer(cmd->target, source)) && !(n->lifecycle->cancelled[j] & (UINT32_C(1) << bit))) {
-                    n->lifecycle->cancelled[j] |= UINT32_C(1) << bit; ++n->stats.failed;
-                }
+                event_t *e = &n->events[j];
+                if (e->valid && e->channel == ch && e->source == i && scope_equal(e->scope, scope)) { e->valid = 0U; }
             }
         }
     }
+    for (i = 0U; i < c->target_count; ++i) {
+        ucn_native_scope_t *prior = &n->lifecycle->retired_target[ch][i];
+        if (!target_peer(c->targets[i], source) || newer || prior->generation >= scope.generation) { continue; }
+        *prior = scope;
+        for (j = 0U; j < UCN_NATIVE_CAPACITY; ++j) {
+            const command_t *cmd = &n->commands[j];
+            uint16_t bit = cmd->unicast ? 0U : i;
+            if (cmd->valid && cmd->channel == ch && cmd->next_target <= bit &&
+                (!cmd->unicast || target_peer(cmd->target, source)) && !(n->lifecycle->cancelled[j] & (UINT32_C(1) << bit))) {
+                n->lifecycle->cancelled[j] |= UINT32_C(1) << bit; ++n->stats.failed;
+            }
+        }
+    }
+}
+ucn_result_t ucn_native_backend_retire_service(ucn_native_t *n, uint16_t service, ucn_native_source_t source, ucn_native_scope_t scope)
+{
+    uint16_t ch; bool newer; ucn_result_t r = enter(n); if (r != UCN_OK) { return r; }
+    r = peer_check(n, service, &source, &scope); if (r != UCN_OK) { return leave(n, r); }
+    newer = peer_newer(n, service, &source, scope.generation);
+    for (ch = 0U; ch < n->channel_count; ++ch) {
+        if (!service || n->channels[ch].service_id == service) { retire_channel(n,ch,source,scope,newer); }
+    }
     return leave(n, UCN_OK);
 }
-ucn_result_t ucn_native_backend_peer_quiescent(ucn_native_t *n, ucn_native_source_t source, ucn_native_scope_t scope, bool *out)
+ucn_result_t ucn_native_backend_retire_peer(ucn_native_t *n, ucn_native_source_t source, ucn_native_scope_t scope)
+{ return ucn_native_backend_retire_service(n, 0U, source, scope); }
+ucn_result_t ucn_native_backend_service_quiescent(ucn_native_t *n, uint16_t service, ucn_native_source_t source, ucn_native_scope_t scope, bool *out)
 {
     uint16_t i, j; bool quiet = true, newer; ucn_result_t r;
     if (!external_output(n, out, sizeof(*out))) { return UCN_ERR_ARGUMENT; }
     r = enter(n); if (r != UCN_OK) { return r; }
-    r = peer_check(n, &source, &scope); if (r != UCN_OK) { return leave(n, r); }
-    newer = peer_newer(n, &source, scope.generation);
+    r = peer_check(n, service, &source, &scope); if (r != UCN_OK) { return leave(n, r); }
+    newer = peer_newer(n, service, &source, scope.generation);
     for (i = 0U; i < UCN_NATIVE_CAPACITY; ++i) {
         const event_t *e = &n->events[i]; const command_t *cmd = &n->commands[i];
-        if (e->valid && source_equal(n->channels[e->channel].sources[e->source], source) && scope_equal(e->scope, scope)) { quiet = false; }
-        if (!cmd->valid || newer) { continue; }
+        if (e->valid && (!service || n->channels[e->channel].service_id == service) &&
+            source_equal(n->channels[e->channel].sources[e->source], source) && scope_equal(e->scope, scope)) { quiet = false; }
+        if (!cmd->valid || newer || (service && n->channels[cmd->channel].service_id != service)) { continue; }
         for (j = 0U; j < n->channels[cmd->channel].target_count; ++j) {
             uint16_t bit = cmd->unicast ? 0U : j;
             if (target_peer(n->channels[cmd->channel].targets[j], source) &&
@@ -242,6 +274,36 @@ ucn_result_t ucn_native_backend_peer_quiescent(ucn_native_t *n, ucn_native_sourc
         }
     }
     *out = quiet; return leave(n, UCN_OK);
+}
+ucn_result_t ucn_native_backend_peer_quiescent(ucn_native_t *n, ucn_native_source_t source, ucn_native_scope_t scope, bool *out)
+{ return ucn_native_backend_service_quiescent(n, 0U, source, scope, out); }
+ucn_result_t ucn_native_backend_retired_service_requirements(ucn_native_t *n, uint16_t service,
+    ucn_native_source_t source, ucn_native_scope_t scope, ucn_native_backend_service_requirements_t *out)
+{
+    ucn_native_backend_service_requirements_t req = {0};
+    uint16_t ch, i;
+    ucn_result_t r;
+    if (!service || !external_output(n,out,sizeof(*out))) { return UCN_ERR_ARGUMENT; }
+    r=enter(n); if (r!=UCN_OK) { return r; }
+    r=peer_check(n,service,&source,&scope);
+    if (r!=UCN_OK && r!=UCN_ERR_NOT_FOUND) { return leave(n,r); }
+    for (ch=0U; ch<n->channel_count; ++ch) {
+        const ucn_native_channel_t *c=&n->channels[ch];
+        if (c->service_id!=service) { continue; }
+        for (i=0U; i<c->source_count; ++i) {
+            if (!source_equal(c->sources[i],source)) { continue; }
+            if (!scope_equal(n->lifecycle->source[ch][i],scope) || !n->lifecycle->retired_source[ch][i]) { return leave(n,UCN_ERR_STATE); }
+            req.inbound=1U;
+        }
+        for (i=0U; i<c->target_count; ++i) {
+            if (!target_peer(c->targets[i],source)) { continue; }
+            if (!scope_equal(n->lifecycle->retired_target[ch][i],scope)) { return leave(n,UCN_ERR_STATE); }
+            req.outbound=1U;
+        }
+        if (req.inbound || req.outbound) { req.minimum=c->security_minimum; req.payload_bytes=c->payload_bytes; }
+        break;
+    }
+    *out=req; return leave(n,UCN_OK);
 }
 static uint32_t recipients(const ucn_native_t *n, uint16_t ch)
 {
@@ -583,6 +645,7 @@ static UCN_I_STACK_PHASE bool prepare_command(ucn_native_t *n, uint16_t i)
     {
         ucn_target_t *target = &n->work.send.target;
         ucn_send_options_t *opt = &n->work.send.options;
+        n->work.send.slot=i;
         n->work.send.native_target = cmd->unicast ? cmd->target : c->targets[cmd->next_target];
         memset(target, 0, sizeof(*target)); target->struct_size = sizeof(*target); target->api_version = UCN_API_VERSION;
         target->address = n->work.send.native_target.address;

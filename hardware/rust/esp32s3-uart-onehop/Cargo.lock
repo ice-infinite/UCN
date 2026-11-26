@@ -1454,6 +1454,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ucn-digest"
+version = "0.0.0"
+dependencies = [
+ "ucn-types",
+]
+
+[[package]]
 name = "ucn-owner"
 version = "0.0.0"
 dependencies = [
@@ -1480,6 +1487,7 @@ dependencies = [
 name = "ucn-security"
 version = "0.0.0"
 dependencies = [
+ "ucn-digest",
  "ucn-owner",
  "ucn-persistence",
  "ucn-types",

@@ -25,6 +25,10 @@ use ucn_types::{
 };
 use ucn_wire::CommonHeader;
 mod fragment_rx;
+#[cfg(all(feature = "native-routed", feature = "peer-reauth"))]
+mod native_retry;
+#[cfg(all(feature = "native-routed", feature = "peer-reauth"))]
+pub(crate) use native_retry::select_prefix;
 
 // Private Coordinator-side read adapter, not a forgeable public parent-proof DTO.
 // Coordinator私有只读适配，不是可由调用方伪造的父域证明DTO。
@@ -125,6 +129,8 @@ pub struct CapabilityRuntime<'a, const BYTES: usize> {
     last_now: u64,
     summary: Option<CapabilitySummary>,
     selected: Option<ProfileSelect>,
+    #[cfg(all(feature = "native-routed", feature = "peer-reauth"))]
+    confirmation_reply: Option<ReplyHandle>,
     transcript: Option<[u8; 16]>,
     request: Option<Request<BYTES>>,
     pending_select: bool,
@@ -245,6 +251,8 @@ impl<'a, const B: usize> CapabilityRuntime<'a, B> {
             last_now: peer.facts.now_us,
             summary: None,
             selected: None,
+            #[cfg(all(feature = "native-routed", feature = "peer-reauth"))]
+            confirmation_reply: None,
             transcript: None,
             request: None,
             pending_select: false,
@@ -515,12 +523,26 @@ impl<'a, const B: usize> CapabilityRuntime<'a, B> {
         scratch: &mut SecurityPacketWorkspace<W>,
         nbytes: usize,
     ) -> Result<Option<ControlAdmission>> {
+        self.admit_mode(peer, security, crypto, scratch, nbytes, false)
+    }
+    fn admit_mode<const S: usize, const R: usize, const W: usize>(
+        &mut self,
+        peer: JournalPeer,
+        security: &mut SecurityOwner<'_, S, R>,
+        crypto: &mut impl CryptoProvider,
+        scratch: &mut SecurityPacketWorkspace<W>,
+        nbytes: usize,
+        retry_only: bool,
+    ) -> Result<Option<ControlAdmission>> {
         let packet = &self.raw[..nbytes];
         let n = 25 + 2 * security.address_width().bytes();
         if packet.len() < n + 16 {
             return Err(Error::Malformed);
         }
         let op = ProtocolOpcode::try_from(u16::from_be_bytes([packet[n - 2], packet[n - 1]]))?;
+        if retry_only && op != ProtocolOpcode::CapabilitySelect {
+            return Err(Error::Access);
+        }
         if op == ProtocolOpcode::CapabilityFragment {
             return self.fragments.receive(
                 peer,
@@ -553,6 +575,38 @@ impl<'a, const B: usize> CapabilityRuntime<'a, B> {
                 .map_err(|_| Error::Malformed)?,
         ))?;
         let access = self.access(peer, op, AccessDirection::Inbound);
+        let plan = OpenPacketPlan {
+            packet,
+            prefix_bytes: n,
+            canonical_identity: &packet[3..n],
+            origin_context: OriginContext::C0 {
+                fingerprint: peer.fingerprint,
+                transaction_id: tx,
+                opcode: op,
+                direction: if peer.facts.peer.principal < peer.facts.local.principal {
+                    SenderDirection::AscendingPrincipal
+                } else {
+                    SenderDirection::DescendingPrincipal
+                },
+            },
+            hop_profile: self.hop,
+        };
+        #[cfg(all(feature = "native-routed", feature = "peer-reauth"))]
+        if retry_only {
+            return self
+                .control
+                .retry_cached(
+                    security,
+                    crypto,
+                    peer.session,
+                    peer.facts,
+                    access,
+                    plan,
+                    scratch,
+                    &mut self.replies,
+                )
+                .map(Some);
+        }
         self.control
             .receive_cached(
                 security,
@@ -560,22 +614,7 @@ impl<'a, const B: usize> CapabilityRuntime<'a, B> {
                 peer.session,
                 peer.facts,
                 access,
-                OpenPacketPlan {
-                    packet,
-                    prefix_bytes: n,
-                    canonical_identity: &packet[3..n],
-                    origin_context: OriginContext::C0 {
-                        fingerprint: peer.fingerprint,
-                        transaction_id: tx,
-                        opcode: op,
-                        direction: if peer.facts.peer.principal < peer.facts.local.principal {
-                            SenderDirection::AscendingPrincipal
-                        } else {
-                            SenderDirection::DescendingPrincipal
-                        },
-                    },
-                    hop_profile: self.hop,
-                },
+                plan,
                 scratch,
                 &mut self.replies,
             )
@@ -830,7 +869,7 @@ impl<'a, const B: usize> CapabilityRuntime<'a, B> {
                     ),
                     peer.facts,
                 )?;
-                self.reserve_reply(
+                let reply = self.reserve_reply(
                     command,
                     ControlBody::CapabilityAck(ProfileAck {
                         selected,
@@ -838,6 +877,12 @@ impl<'a, const B: usize> CapabilityRuntime<'a, B> {
                     }),
                     now,
                 )?;
+                #[cfg(all(feature = "native-routed", feature = "peer-reauth"))]
+                {
+                    self.confirmation_reply = Some(reply);
+                }
+                #[cfg(not(all(feature = "native-routed", feature = "peer-reauth")))]
+                let _ = reply;
                 self.selected = Some(selected);
                 self.transcript = Some(transcript);
                 self.phase = CapabilityPhase::Confirmed;
@@ -1214,6 +1259,61 @@ impl<'a, const B: usize> CapabilityRuntime<'a, B> {
         }
         Ok(expected)
     }
+    #[cfg(all(feature = "native-routed", feature = "peer-reauth"))]
+    /// Seed the first routed registration from a confirmed exchange, without minting a lease.
+    /// This does not stop or release the original Capability runtime.
+    /// # Errors
+    /// Unconfirmed negotiation, live physical work, or incompatible destination cache.
+    pub fn seed_native_cache<
+        const S: usize,
+        const R: usize,
+        const L: usize,
+        const T: usize,
+        const X: usize,
+        const K: usize,
+    >(
+        &self,
+        peer: JournalPeer,
+        security: &SecurityOwner<'_, S, R>,
+        adapter: &AdapterOwner<'_, L, T, X, B>,
+        target: &mut CapabilityOwner<K>,
+    ) -> Result<PeerCapabilityRef> {
+        self.selected(peer, security, adapter)?;
+        if !adapter.tx_is_quiescent() {
+            return Err(Error::State);
+        }
+        let (source, _) = self.handoff_cache()?;
+        let auth =
+            security.authenticated_peer_view(peer.session, peer.facts, peer.link.slot() + 1)?;
+        target.seed_cached_peer(source, auth, peer.facts.now_us)
+    }
+
+    #[cfg(all(feature = "native-routed", feature = "peer-reauth"))]
+    pub(crate) fn handoff_cache(&self) -> Result<(&CapabilityOwner<1>, PeerCapabilityRef)> {
+        if !self.control.is_empty()
+            || self.fragments.pending()
+            || self.pending_select
+            || self.request.as_ref().is_some_and(|r| r.token.is_some())
+        {
+            return Err(Error::State);
+        }
+        if self.role == CapabilityRole::Responder && self.confirmation_reply.is_none() {
+            return Err(Error::NotFound);
+        }
+        if let Some(h) = self.confirmation_reply {
+            if self.replies.view(h)?.phase != crate::ReplyPhase::Cached {
+                return Err(Error::State);
+            }
+        }
+        for i in 0..3 {
+            if let Some(h) = self.replies.handle_at(i) {
+                if self.replies.view(h)?.phase != crate::ReplyPhase::Cached {
+                    return Err(Error::State);
+                }
+            }
+        }
+        Ok((&self.capabilities, self.reference))
+    }
     /// Stop new work and disable dedicated RX; ambiguous attempts remain owned.
     /// 停止新工作并关闭专属RX，不清不确定物理Attempt。
     /// # Errors
@@ -1242,6 +1342,15 @@ impl<'a, const B: usize> CapabilityRuntime<'a, B> {
         driver: &mut impl TxDriver,
         budget: usize,
     ) -> Result<usize> {
+        self.retire_inner(adapter, driver, budget, false)
+    }
+    fn retire_inner<const L: usize, const T: usize, const RX: usize>(
+        &mut self,
+        adapter: &mut AdapterOwner<'_, L, T, RX, B>,
+        driver: &mut impl TxDriver,
+        budget: usize,
+        shared: bool,
+    ) -> Result<usize> {
         if self.gate.is_active()
             || budget == 0
             || adapter.adapter_instance() != self.peer.link.adapter_instance()
@@ -1262,10 +1371,12 @@ impl<'a, const B: usize> CapabilityRuntime<'a, B> {
                         self.control.ack(h)?;
                     }
                     self.fragments.discard();
-                    match adapter.rx_claim(&mut self.raw) {
-                        Ok(v) => adapter.rx_retire(v.token)?,
-                        Err(Error::NotFound) => {}
-                        Err(e) => return Err(e),
+                    if !shared {
+                        match adapter.rx_claim(&mut self.raw) {
+                            Ok(v) => adapter.rx_retire(v.token)?,
+                            Err(Error::NotFound) => {}
+                            Err(e) => return Err(e),
+                        }
                     }
                 }
                 continue;

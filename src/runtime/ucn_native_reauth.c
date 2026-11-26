@@ -5,6 +5,7 @@
 #define MAGIC UINT32_C(0x52415554)
 #define TRY(x) do { ucn_result_t r_ = (x); if (r_ != UCN_OK) return r_; } while (0)
 #define P(r) ((r)->config.parents->config)
+#define LINK_GENERATION(r) ((r)->config.link_generation)
 enum { IDLE, HELLO, CHALLENGE, RESPONSE, PERSIST_I, PERSIST_R, ACCEPT, PUBLISH, ESTABLISHED };
 static const uint8_t domain[] = "UCN6-PEER-REAUTH-V2";
 static uint32_t get32(const uint8_t *b)
@@ -68,7 +69,8 @@ ucn_result_t ucn_i_native_reauth_check(ucn_i_native_reauth_t *r,uint64_t now,boo
     r->now_us=now;
     if(live) {
         if(r->stopped || r->failed) return UCN_ERR_STATE;
-        TRY(ucn_i_native_join_bindings_current(r->config.parents,now,&r->current));
+        TRY(ucn_i_native_join_bindings_on_link(r->config.parents,P(r).link_index,P(r).physical_peer,
+            LINK_GENERATION(r),now,&r->current));
     }
     return UCN_OK;
 }
@@ -109,7 +111,7 @@ static ucn_result_t make_record(ucn_i_native_reauth_t *r)
     put64(b+116,r->config.session_lifetime_us);
     if(r->config.initiator) {
         history(b,p,true); TRY(successor(b)); put16(b+80,(uint16_t)(P(r).link_index+1U));
-        put32(b+84,P(r).link_generation); put64(b+92,r->config.transaction); put64(b+100,r->config.nonce);
+        put32(b+84,LINK_GENERATION(r)); put64(b+92,r->config.transaction); put64(b+100,r->config.nonce);
     }
     return UCN_OK;
 }
@@ -130,12 +132,14 @@ ucn_result_t ucn_i_native_reauth_init(ucn_i_native_reauth_t *r,const ucn_i_nativ
     if(!parent_disjoint(c->parents,r,sizeof(*r)) || !parent_disjoint(c->parents,c,sizeof(*c)))
         return UCN_ERR_ARGUMENT;
     r->config=*c; r->configuration_source=c;
-    result=ucn_i_native_join_bindings_current(c->parents,now,&r->current);
+    if(!LINK_GENERATION(r)) LINK_GENERATION(r)=P(r).link_generation;
+    result=ucn_i_native_join_bindings_on_link(c->parents,P(r).link_index,P(r).physical_peer,
+        LINK_GENERATION(r),now,&r->current);
     if(result!=UCN_OK) goto fail;
     result=ucn_i_adapter_obligations_drained(P(r).adapter,&drained);
     if(result!=UCN_OK || !drained) { result=UCN_ERR_STATE; goto fail; }
     result=ucn_i_adapter_link_snapshot(P(r).adapter,P(r).link_index,&generation,&mtu,&ready);
-    if(result!=UCN_OK || !ready || generation!=P(r).link_generation || mtu<123U+2U*P(r).address_width) {
+    if(result!=UCN_OK || !ready || generation!=LINK_GENERATION(r) || mtu<123U+2U*P(r).address_width) {
         result=UCN_ERR_CONFIG; goto fail;
     }
     r->callbacks_remaining=(uint16_t)(4U*c->max_attempts);
@@ -195,7 +199,7 @@ static ucn_result_t submit(ucn_i_native_reauth_t *r)
     f->opcode=opcode(r->tx_stage); f->traffic_class=2U; f->hop_limit=1U;
     f->interaction_role=(r->tx_stage&1U)?2U:1U; f->payload_kind=UCN_I_PAYLOAD_CONTROL;
     TRY(ucn_i_c0_encode(f,P(r).address_width,0U,r->tx_frame,sizeof(r->tx_frame),&r->tx_frame_bytes));
-    TRY(ucn_i_adapter_tx_reserve(P(r).adapter,P(r).link_index,P(r).link_generation,0U,&r->tx_token));
+    TRY(ucn_i_adapter_tx_reserve(P(r).adapter,P(r).link_index,LINK_GENERATION(r),0U,&r->tx_token));
     r->tx_live=1U; ++r->attempts; TRY(ucn_i_native_reauth_enter(r));
     result=ucn_i_adapter_tx_submit_ref(P(r).adapter,&r->tx_token,r->tx_frame,r->tx_frame_bytes,&r->tx_view);
     return ucn_i_native_reauth_leave(r,result);
@@ -265,7 +269,7 @@ static ucn_result_t accept(ucn_i_native_reauth_t *r,uint8_t stage)
     if(r->phase==HELLO && stage==0U) {
         r->record=r->incoming; history(r->record.canonical,&r->previous,false);
         put16(r->record.canonical+82,(uint16_t)(P(r).link_index+1U));
-        put32(r->record.canonical+88,P(r).link_generation); put64(r->record.canonical+108,r->config.nonce);
+        put32(r->record.canonical+88,LINK_GENERATION(r)); put64(r->record.canonical+108,r->config.nonce);
         TRY(successor(r->record.canonical)); TRY(queue(r,1U)); r->phase=RESPONSE;
     } else if(r->phase==CHALLENGE && stage==1U) {
         r->record=r->incoming; memcpy(r->challenge_proof,r->rx_logical+209,r->config.proof_bytes);
@@ -290,7 +294,7 @@ ucn_result_t ucn_i_native_reauth_receive_claimed(ucn_i_native_reauth_t *r,const 
     if(r->handed_off)return UCN_ERR_STATE;
     if(now>=r->deadline_us)return UCN_ERR_TIMEOUT;
     if(r->attempts>=r->config.max_attempts)return UCN_ERR_EXHAUSTED;
-    if(!rx || rx->link_slot!=P(r).link_index || rx->link_instance_generation!=P(r).link_generation ||
+    if(!rx || rx->link_slot!=P(r).link_index || rx->link_instance_generation!=LINK_GENERATION(r) ||
        rx->meta.sender_discriminator!=P(r).physical_peer || rx->meta.timestamp_us<r->started_us ||
        rx->meta.timestamp_us>now)return UCN_ERR_SECURITY;
     f=&r->scratch.wire.frame; TRY(ucn_i_c0_decode(rx->frame,rx->frame_bytes,P(r).address_width,0U,f));
@@ -327,7 +331,7 @@ ucn_result_t ucn_i_native_reauth_session_current(ucn_i_native_reauth_t *r,uint64
     if(r->phase!=ESTABLISHED || !r->active || r->work)return UCN_ERR_STATE;
     TRY(ucn_i_security_session_candidate_get(P(r).security,r->session,&r->current.candidate));
     r->scratch.durable.facts.local=r->current.candidate.local; r->scratch.durable.facts.peer=r->current.candidate.peer;
-    r->scratch.durable.facts.link_generation=P(r).link_generation;
+    r->scratch.durable.facts.link_generation=LINK_GENERATION(r);
     r->scratch.durable.facts.policy_generation=r->config.policy_generation; r->scratch.durable.facts.now_us=now;
     TRY(ucn_i_security_c1_context_check(P(r).security,&r->session,&r->scratch.durable.facts,
         r->current.candidate.origin_fingerprint,r->current.candidate.hop_fingerprint));
@@ -344,7 +348,7 @@ ucn_result_t ucn_i_native_reauth_stop(ucn_i_native_reauth_t *r,uint64_t now)
     TRY(ucn_i_native_reauth_check(r,now,false));
     if(r->handed_off)return UCN_ERR_STATE;
     TRY(ucn_i_adapter_link_snapshot(P(r).adapter,P(r).link_index,&generation,&mtu,&ready));
-    if(generation!=P(r).link_generation)return UCN_ERR_STATE;
+    if(generation!=LINK_GENERATION(r))return UCN_ERR_STATE;
     r->stopped=1U; r->tx_ready=0U;
     if(r->session.session_generation)TRY(ucn_i_security_fence(P(r).security,r->session));
     return UCN_OK;
@@ -356,12 +360,16 @@ ucn_result_t ucn_i_native_reauth_quiescent(ucn_i_native_reauth_t *r,bool *out)
     *out=(r->stopped || r->handed_off) && !r->tx_live && !r->work;
     return UCN_OK;
 }
-ucn_result_t ucn_i_native_reauth_handoff(ucn_i_native_reauth_t *r,uint64_t now,ucn_i_native_join_current_t *out)
+ucn_result_t ucn_i_native_reauth_handoff_ready(ucn_i_native_reauth_t *r,uint64_t now,ucn_i_native_join_current_t *out)
 {
     if(!r || r->magic!=MAGIC || !disjoint(r,out,sizeof(*out)))return UCN_ERR_ARGUMENT;
     TRY(ucn_i_native_reauth_check(r,now,true));
     if(r->handed_off || r->phase!=ESTABLISHED || r->tx_live || r->work)return UCN_ERR_STATE;
-    TRY(ucn_i_native_reauth_session_current(r,now,out));
-    r->handed_off=1U; r->tx_ready=0U;
+    return ucn_i_native_reauth_session_current(r,now,out);
+}
+ucn_result_t ucn_i_native_reauth_handoff(ucn_i_native_reauth_t *r,uint64_t now,ucn_i_native_join_current_t *out)
+{
+    TRY(ucn_i_native_reauth_handoff_ready(r,now,out));
+    ucn_i_native_reauth_publish_handoff(r);
     return UCN_OK;
 }

@@ -1,25 +1,27 @@
 # UniLink / UCN v6
 
 **UniLink** 是协议品牌名，**UCN（Unified Communication Network）** 是代码与架构名称。当前
-`v6-development` 分支只构建 UCN v6；v4/v5 运行时代码、公共头、兼容 Stub、双栈测试和旧
-CMake 开关已从当前发布树删除。v5 的最后实验快照保存在 Git 分支
+`v6-simplified-rust` 分支维护 v6 简化版的 C 与 Rust 实现，不构建 v4/v5 双栈。v5 的最后实验快照保存在 Git 分支
 `v5-final-experimental` 与 Tag `v5.0.0-experimental-final`。
 
 UCN v6 是面向 MCU 的 C99 有界通信协议实现。它把身份、Wire、安全、消息语义、路由、QoS、
 可靠传输和物理接口分层；Realtime 与 Cluster 是互不依赖的可选模块。运行时不用堆分配，
 Nano/Lite/Full 只改变容量和可发送上限，不改变解析同一 v6 Wire 的能力。
 
-## 原生简化接口首轮
+## 从原生接口开始
 
 面向MCU业务的接口从[可运行原生示例](examples/native/README.md)开始：保留最小`ucn_send`，
 默认不构建的`UCN::native`提供静态发布订阅，C++/Rust提供typed薄外观。示例三节点真实软件
 回环，16 B健康正文+11 B普通头，头新增0 B；没有操作真实硬件。
 
-首轮Native仅接显式可信的静态网络，认证/加密/可靠/RPC要求明确拒绝，不静默降级。
-高级协议Owner的存在不等于已经接入这个外观。[本轮实现与回归报告](docs/08-实现与验证/版本演进/UCN_V6S_原生API首轮四项实施与整体自审报告.md)
-保留所有通过项及Release/Nano遗留栈/分析器失败；不是全配置或生产放行。
+安装包中的静态后端仅用于显式可信的网络；不可用的认证、加密、可靠和 RPC 要求会拒绝，不静默降级。
+C Lite/Full 与 Rust 的认证后端已在仓库 Host 测试中接通动态入网、Capability、原句柄续接；
+C 动态装配目前是仓库内私有入口，不是可安装的动态 SDK。按[跨语言软件门禁](docs/00-项目管理/13-C-Rust动态接入软件互通实施计划.md)
+复跑互通，按[首版交付检查](docs/08-实现与验证/版本演进/UCN_V6S_首版ESP32S3_UART软件交付检查.md)核对目标端边界。
 
-## 当前实现
+## 仓库中的协议模块
+
+以下包括模型和独立 Owner，不表示它们全部已接入公开 Native API 或目标固件。
 
 - 单一 v6 Wire：A0～A3 地址档、CRC32C、Hop/Group/E2E 安全选择器与 canonical AAD；
 - Device Principal、Realm Address Binding Generation、Bootstrap 与 Peer Reauth；
@@ -58,7 +60,8 @@ cmake --build build-nano --parallel
 ```powershell
 cmake --install build --prefix install
 # 外部工程：find_package(UCN 6 CONFIG REQUIRED)
-#            target_link_libraries(app PRIVATE UCN::ucn)
+#            target_link_libraries(app PRIVATE UCN::simplified)
+# 静态发布订阅：配置 -DUCN_FEATURE_NATIVE=ON，消费者链接 UCN::native
 ```
 
 公共入口为 `#include <ucn/ucn.h>`。
@@ -76,7 +79,7 @@ Realtime、Cluster、Adapter 通过 CMake Feature 开关裁剪。Feature 关闭�
 
 ## 重要成熟度边界
 
-当前已完成的是 v6 软件实现、Host 测试、模型和发布面收口，不是 UCN 1.0 RC：
+当前有可运行的 Host 路径和 ESP32-S3 诊断固件；首版完整动态安全 Native 固件和发布面尚未收口，不是 UCN 1.0 RC：
 
 - ESP32-S3、多 Bearer、CAN/CAN-FD、USB、ISR/DMA、真实 Flash 掉电尚需同一候选提交实测；
 - Realtime 的硬件 timestamp、asymmetry 与 uncertainty 上界尚需测量；
@@ -99,4 +102,4 @@ Realtime、Cluster、Adapter 通过 CMake Feature 开关裁剪。Feature 关闭�
 - [V6-15 单一发布面与多轮自审](docs/08-实现与验证/版本演进/UCN_V6_15_单一协议发布面与多轮自审报告.md)
 - [V6X-A01～A11 外审整改与跨模块自审](docs/08-实现与验证/版本演进/UCN_V6_外审V6X_A01_A11整改与跨模块自审报告.md)
 
-源码以 `include/ucn/v6/` 和 `src/v6/` 为当前事实；旧文档只用于解释历史决策。
+源码以 `include/ucn/`、`src/` 和 `rust/crates/` 为当前事实；旧文档只用于解释历史决策。

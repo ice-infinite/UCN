@@ -123,6 +123,26 @@ impl BackendScope {
         slot: 0,
     };
 }
+/// An exact remote registration in one configured Native service.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ServiceScope {
+    /// Fixed business service.
+    pub service: ServiceId,
+    /// Exact binding and product principal label.
+    pub source: Source,
+    /// Backend-issued endpoint scope.
+    pub scope: BackendScope,
+}
+/// Which directions the original channel is configured to use.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ServiceUse {
+    /// This peer can deliver to the local subscriber.
+    pub inbound: bool,
+    /// The local publisher can target this peer.
+    pub outbound: bool,
+    /// Exact fixed channel sample length.
+    pub payload_bytes: u16,
+}
 struct LifecycleState<const N: usize> {
     source: [[BackendScope; 16]; N],
     retired_source: [[bool; 16]; N],
@@ -137,7 +157,13 @@ fn scope_namespace(a: BackendScope, b: BackendScope) -> bool {
     a.instance == b.instance && a.slot == b.slot
 }
 impl<const N: usize> LifecycleState<N> {
-    fn check(&self, state: &State<N>, source: Source, scope: BackendScope) -> Result<()> {
+    fn check(
+        &self,
+        state: &State<N>,
+        source: Source,
+        scope: BackendScope,
+        service: Option<ServiceId>,
+    ) -> Result<()> {
         if scope.instance == 0 || scope.generation == 0 {
             return Err(Error::Argument);
         }
@@ -149,6 +175,9 @@ impl<const N: usize> LifecycleState<N> {
             let Some(c) = channel else {
                 continue;
             };
+            if service.is_some_and(|service| c.service != service) {
+                continue;
+            }
             for (i, configured) in c.sources.iter().enumerate() {
                 let Some(configured) = configured else {
                     continue;
@@ -179,12 +208,19 @@ impl<const N: usize> LifecycleState<N> {
             Err(Error::NotFound)
         }
     }
-    fn newer(&self, state: &State<N>, source: Source, scope: BackendScope) -> bool {
+    fn newer(
+        &self,
+        state: &State<N>,
+        source: Source,
+        scope: BackendScope,
+        service: Option<ServiceId>,
+    ) -> bool {
         state.channels.iter().enumerate().any(|(ch, c)| {
             c.is_some_and(|c| {
-                c.sources.iter().enumerate().any(|(i, s)| {
-                    *s == Some(source) && self.source[ch][i].generation > scope.generation
-                })
+                service.is_none_or(|service| c.service == service)
+                    && c.sources.iter().enumerate().any(|(i, s)| {
+                        *s == Some(source) && self.source[ch][i].generation > scope.generation
+                    })
             })
         })
     }
@@ -1026,6 +1062,12 @@ pub trait Backend {
     /// # Errors
     /// Forward Core time, lifecycle and indeterminate-driver errors.
     fn step(&mut self, now: u64, budget: u16) -> Result<()>;
+    /// Preflight external typed maintenance before fencing the application facade.
+    /// # Errors
+    /// Backend still owns a maintenance lane that must be handed off or drained.
+    fn check_stop(&self) -> Result<()> {
+        Ok(())
+    }
     /// Fence Core admission and begin actual retirement.
     /// # Errors
     /// Forward Core lifecycle and Adapter errors.
@@ -1124,8 +1166,8 @@ impl<
 ///     let _ = ucn_native::NativeRoot::new(backend, inbox, 1, &[]);
 /// }
 /// ```
-pub struct NativeRoot<const N: usize = 4> {
-    backend: &'static mut dyn Backend,
+pub struct NativeRoot<const N: usize = 4, B: Backend + ?Sized + 'static = dyn Backend> {
+    backend: &'static mut B,
     inbox: &'static Inbox<N>,
     stopped: bool,
 }
@@ -1137,6 +1179,20 @@ impl<const N: usize> NativeRoot<N> {
     /// non-pristine Core or insufficient endpoint capacity; no partial endpoint install.
     pub fn new(
         backend: &'static mut dyn Backend,
+        inbox: &'static Inbox<N>,
+        instance: u32,
+        channels: &[Channel],
+    ) -> Result<Self> {
+        Self::new_typed(backend, inbox, instance, channels)
+    }
+}
+
+impl<const N: usize, B: Backend + ?Sized + 'static> NativeRoot<N, B> {
+    /// Attach a typed backend without exposing it through the application handle.
+    /// # Errors
+    /// Same validation and lifetime requirements as [`NativeRoot::new`].
+    pub fn new_typed(
+        backend: &'static mut B,
         inbox: &'static Inbox<N>,
         instance: u32,
         channels: &[Channel],
@@ -1247,6 +1303,106 @@ impl<const N: usize> NativeRoot<N> {
     /// # Errors
     /// Invalid scope or inactive lifecycle management.
     pub fn retire_peer(&mut self, source: Source, scope: BackendScope) -> Result<()> {
+        NativeMaintenance { inbox: self.inbox }.retire_peer(source, scope)
+    }
+    /// Query application obligations, not physical Driver work.
+    /// # Errors
+    /// Invalid scope or inactive lifecycle management.
+    pub fn peer_quiescent(&self, source: Source, scope: BackendScope) -> Result<bool> {
+        NativeMaintenance { inbox: self.inbox }.peer_quiescent(source, scope)
+    }
+    /// Execute a backend-defined control operation between protocol/callback visits.
+    /// No mutable backend or application handle is borrowed to the caller.
+    /// # Errors
+    /// Stopped/reentrant Root, missing lifecycle storage, backwards time, or backend rejection.
+    pub fn maintain<M>(&mut self, command: M, now: u64) -> Result<B::Output>
+    where
+        B: BackendMaintenance<M>,
+    {
+        {
+            let mut s = self
+                .inbox
+                .state
+                .try_borrow_mut()
+                .map_err(|_| Error::State)?;
+            if !s.running
+                || s.stopping
+                || s.stepping
+                || s.dispatching
+                || s.lifecycle.is_none()
+                || now < s.now
+            {
+                return Err(Error::State);
+            }
+            s.now = now;
+        }
+        self.backend
+            .maintain(command, NativeMaintenance { inbox: self.inbox }, now)
+    }
+}
+
+/// Control operations supplied only by a typed backend; not part of the application `CommandPort`.
+pub trait BackendMaintenance<M>: Backend {
+    /// Typed operation result.
+    type Output;
+    /// Apply one bounded control operation, using only this Root's lifecycle scope.
+    /// # Errors
+    /// Rejected owner, phase, scope, or underlying protocol operation.
+    fn maintain<const N: usize>(
+        &mut self,
+        command: M,
+        scopes: NativeMaintenance<'_, N>,
+        now: u64,
+    ) -> Result<Self::Output>;
+}
+
+/// Short-lived application-scope barrier for trusted backend maintenance.
+pub struct NativeMaintenance<'a, const N: usize> {
+    inbox: &'a Inbox<N>,
+}
+impl<const N: usize> NativeMaintenance<'_, N> {
+    /// Look up the original channel use for one exact backend endpoint.
+    /// # Errors
+    /// Reentry, no lifecycle storage, or conflicting scope rejects.
+    pub fn service_use(&self, entry: ServiceScope) -> Result<Option<ServiceUse>> {
+        let s = self.inbox.state.try_borrow().map_err(|_| Error::State)?;
+        let storage = s.lifecycle.ok_or(Error::State)?;
+        let l = storage.state.try_borrow().map_err(|_| Error::State)?;
+        let Some(c) = s
+            .channels
+            .iter()
+            .flatten()
+            .find(|c| c.service == entry.service)
+        else {
+            return Ok(None);
+        };
+        let inbound = c.sources.contains(&Some(entry.source));
+        let outbound = c
+            .targets
+            .iter()
+            .flatten()
+            .any(|t| target_peer(*t, entry.source));
+        if !inbound && !outbound {
+            return Ok(None);
+        }
+        l.check(&s, entry.source, entry.scope, Some(entry.service))?;
+        Ok(Some(ServiceUse {
+            inbound,
+            outbound,
+            payload_bytes: c.payload_bytes,
+        }))
+    }
+    /// Validate all exact scopes and retain the facade borrow through one synchronous commit.
+    /// `commit` must not invoke application, Driver or Provider callbacks. A rejected commit
+    /// leaves every facade queue/lineage unchanged.
+    /// # Errors
+    /// Invalid/duplicate scope or a rejected commit.
+    pub fn retire_services_after<R>(
+        &self,
+        entries: &[Option<ServiceScope>],
+        current: bool,
+        commit: impl FnOnce() -> Result<R>,
+    ) -> Result<R> {
         let mut s = self
             .inbox
             .state
@@ -1254,12 +1410,82 @@ impl<const N: usize> NativeRoot<N> {
             .map_err(|_| Error::State)?;
         let storage = s.lifecycle.ok_or(Error::State)?;
         let mut l = storage.state.try_borrow_mut().map_err(|_| Error::State)?;
-        l.check(&s, source, scope)?;
-        let newer = l.newer(&s, source, scope);
+        for (i, entry) in entries.iter().enumerate() {
+            let Some(entry) = entry else {
+                continue;
+            };
+            if entries[..i]
+                .iter()
+                .flatten()
+                .any(|old| (old.service, old.source) == (entry.service, entry.source))
+            {
+                return Err(Error::Argument);
+            }
+            l.check(&s, entry.source, entry.scope, Some(entry.service))?;
+        }
+        let result = commit()?;
+        for entry in entries.iter().flatten() {
+            Self::retire_locked(
+                &mut s,
+                &mut l,
+                entry.source,
+                entry.scope,
+                Some(entry.service),
+                current,
+            );
+        }
+        Ok(result)
+    }
+
+    /// Validate a scope without modifying queued work.
+    /// # Errors
+    /// Missing lifecycle storage, foreign scope or unconfigured source.
+    pub fn check_peer(&self, source: Source, scope: BackendScope) -> Result<()> {
+        let s = self.inbox.state.try_borrow().map_err(|_| Error::State)?;
+        let storage = s.lifecycle.ok_or(Error::State)?;
+        let l = storage.state.try_borrow().map_err(|_| Error::State)?;
+        l.check(&s, source, scope, None)
+    }
+    /// Retire only old queued source samples and pending targets.
+    /// # Errors
+    /// Same as [`Self::check_peer`].
+    pub fn retire_peer(&self, source: Source, scope: BackendScope) -> Result<()> {
+        self.retire(source, scope, false)
+    }
+    /// Retire work queued during a verified current fence immediately before cutover.
+    /// # Errors
+    /// The backend must still hold the exact fenced registration, not a stale scope.
+    pub fn retire_current_peer(&self, source: Source, scope: BackendScope) -> Result<()> {
+        self.retire(source, scope, true)
+    }
+    fn retire(&self, source: Source, scope: BackendScope, current: bool) -> Result<()> {
+        let mut s = self
+            .inbox
+            .state
+            .try_borrow_mut()
+            .map_err(|_| Error::State)?;
+        let storage = s.lifecycle.ok_or(Error::State)?;
+        let mut l = storage.state.try_borrow_mut().map_err(|_| Error::State)?;
+        l.check(&s, source, scope, None)?;
+        Self::retire_locked(&mut s, &mut l, source, scope, None, current);
+        Ok(())
+    }
+    fn retire_locked(
+        s: &mut State<N>,
+        l: &mut LifecycleState<N>,
+        source: Source,
+        scope: BackendScope,
+        service: Option<ServiceId>,
+        current: bool,
+    ) {
+        let newer = l.newer(s, source, scope, service);
         for ch in 0..N {
             let Some(c) = s.channels[ch] else {
                 continue;
             };
+            if service.is_some_and(|service| c.service != service) {
+                continue;
+            }
             for (i, configured) in c.sources.iter().enumerate() {
                 if *configured == Some(source) {
                     if l.source[ch][i].generation <= scope.generation {
@@ -1276,9 +1502,11 @@ impl<const N: usize> NativeRoot<N> {
                 }
             }
             for (i, configured) in c.targets.iter().flatten().enumerate() {
+                let prior = l.retired_target[ch][i].generation;
                 if !target_peer(*configured, source)
                     || newer
-                    || l.retired_target[ch][i].generation >= scope.generation
+                    || prior > scope.generation
+                    || (!current && prior == scope.generation)
                 {
                     continue;
                 }
@@ -1296,24 +1524,39 @@ impl<const N: usize> NativeRoot<N> {
                 }
             }
         }
-        Ok(())
     }
     /// Query application obligations, not physical Driver work.
     /// # Errors
     /// Invalid scope or inactive lifecycle management.
     pub fn peer_quiescent(&self, source: Source, scope: BackendScope) -> Result<bool> {
+        self.peer_quiescent_with(source, scope, None)
+    }
+    /// Query exactly one service's application obligations.
+    /// # Errors
+    /// Invalid scope or inactive lifecycle management.
+    pub fn service_quiescent(&self, entry: ServiceScope) -> Result<bool> {
+        self.peer_quiescent_with(entry.source, entry.scope, Some(entry.service))
+    }
+    fn peer_quiescent_with(
+        &self,
+        source: Source,
+        scope: BackendScope,
+        service: Option<ServiceId>,
+    ) -> Result<bool> {
         let s = self.inbox.state.try_borrow().map_err(|_| Error::State)?;
         let storage = s.lifecycle.ok_or(Error::State)?;
         let l = storage.state.try_borrow().map_err(|_| Error::State)?;
-        l.check(&s, source, scope)?;
-        if s.events
-            .iter()
-            .flatten()
-            .any(|e| e.sample.source == source && e.scope == Some(scope))
-        {
+        l.check(&s, source, scope, service)?;
+        if s.events.iter().flatten().any(|e| {
+            e.sample.source == source
+                && e.scope == Some(scope)
+                && service.is_none_or(|service| {
+                    s.channels[e.channel].is_some_and(|c| c.service == service)
+                })
+        }) {
             return Ok(false);
         }
-        if l.newer(&s, source, scope) {
+        if l.newer(&s, source, scope, service) {
             return Ok(true);
         }
         for (j, job) in s.jobs.iter().enumerate() {
@@ -1321,6 +1564,9 @@ impl<const N: usize> NativeRoot<N> {
                 continue;
             };
             let c = s.channels[job.channel].ok_or(Error::State)?;
+            if service.is_some_and(|service| c.service != service) {
+                continue;
+            }
             for (i, configured) in c.targets.iter().flatten().enumerate() {
                 let bit = if job.target.is_some() { 0 } else { i };
                 if target_peer(*configured, source)
@@ -1335,6 +1581,9 @@ impl<const N: usize> NativeRoot<N> {
         }
         Ok(true)
     }
+}
+
+impl<const N: usize, B: Backend + ?Sized + 'static> NativeRoot<N, B> {
     /// Start once. Closed/fenced objects cannot be resurrected by restart.
     /// # Errors
     /// Already running/stopping, invalid time or actual Core start failure.
@@ -1355,6 +1604,7 @@ impl<const N: usize> NativeRoot<N> {
     /// # Errors
     /// Active protocol step or actual Core stop failure.
     pub fn stop(&mut self) -> Result<()> {
+        self.backend.check_stop()?;
         {
             let mut s = self.inbox.state.borrow_mut();
             if s.stepping {

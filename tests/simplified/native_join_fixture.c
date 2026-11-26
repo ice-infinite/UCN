@@ -254,7 +254,8 @@ ucn_result_t native_join_fixture_foundation_init(native_join_fixture_t *f)
     return UCN_ERR_STATE;
 }
 
-ucn_result_t native_join_fixture_provision_authority_binding(native_join_fixture_t *f)
+static ucn_result_t fixture_provision_authority(native_join_fixture_t *f,
+    uint32_t authority_generation, uint64_t lease_sequence)
 {
     ucn_i_identity_config_t cfg;
     ucn_i_lock_ops_t lock;
@@ -275,19 +276,19 @@ ucn_result_t native_join_fixture_provision_authority_binding(native_join_fixture
     result = ucn_i_identity_owner_init(&f->identity, &cfg);
     if (result != UCN_OK) return result;
     /* Separate provisioning issuer; the JOIN Authority is provisioned below. */
-    f->authority.lease_sequence = 6U; f->authority.local_deadline_us = 10000000U;
+    f->authority.lease_sequence = lease_sequence; f->authority.local_deadline_us = 10000000U;
     f->authority.record_generation = 1U; f->authority.foundation_transaction_id = 1U;
     f->authority.witness_generation = 1U; f->authority.runtime_instance = 10U;
-    f->authority.realm_id = 42U; f->authority.authority_generation = 3U;
+    f->authority.realm_id = 42U; f->authority.authority_generation = authority_generation;
     f->authority.authority_owner_instance = 19U; f->authority.persistence_owner_instance = 22U;
     f->authority.schema_id = UCN_I_IDENTITY_AUTHORITY_SCHEMA_ID; f->authority.schema_version = 1U;
     memset(f->authority.principal, 0x11, sizeof(f->authority.principal));
     memset(f->authority.body_digest, 0x33, sizeof(f->authority.body_digest));
     f->issue.transaction_id = 100U; f->issue.challenge_started_local_us = 100U;
     f->issue.challenge_deadline_us = 9000000U; f->issue.lease_duration_us = 8000000U;
-    f->issue.authority_lease_sequence = 6U; f->issue.runtime_instance = 10U;
+    f->issue.authority_lease_sequence = lease_sequence; f->issue.runtime_instance = 10U;
     f->issue.realm_id = 42U; f->issue.address = 9U; f->issue.binding_generation = 1U;
-    f->issue.authority_generation = 3U; f->issue.link_generation = f->device ? 3U : 9U;
+    f->issue.authority_generation = authority_generation; f->issue.link_generation = f->device ? 3U : 9U;
     f->issue.admission_generation = 1U; f->issue.admission_owner_instance = 20U;
     f->issue.address_width = 2U; f->issue.mode = UCN_I_IDENTITY_ADDRESS_LEASED;
     memset(f->issue.principal, 0x22, sizeof(f->issue.principal));
@@ -362,6 +363,9 @@ ucn_result_t native_join_fixture_provision_authority_binding(native_join_fixture
     return ucn_i_persistence_proof_retire(f->persistence, f->persistence_handle);
 }
 
+ucn_result_t native_join_fixture_provision_authority_binding(native_join_fixture_t *f)
+{ return fixture_provision_authority(f, 3U, 6U); }
+
 static ucn_result_t fixture_session_policy(void *context,
     const ucn_i_security_candidate_t *candidate,
     const ucn_i_security_acl_rule_t **rules, uint16_t *count)
@@ -380,7 +384,7 @@ static ucn_result_t fixture_session_policy(void *context,
     *rules = f->session_acl_rules; *count = 2U; return UCN_OK;
 }
 
-ucn_result_t native_join_fixture_init_with_mtu(native_join_fixture_t *f, bool device, uint16_t mtu)
+static ucn_result_t fixture_init(native_join_fixture_t *f, bool device, uint16_t mtu, bool initial)
 {
     ucn_ports_t ports;
     ucn_link_port_t link;
@@ -391,7 +395,8 @@ ucn_result_t native_join_fixture_init_with_mtu(native_join_fixture_t *f, bool de
     if (mtu < 127U || mtu > UCN_ADAPTER_FRAME_BYTES) return UCN_ERR_CONFIG;
     r = native_join_fixture_foundation_init(f); if (r != UCN_OK) return r;
     f->device = device ? 1U : 0U;
-    r = native_join_fixture_provision_authority_binding(f); if (r != UCN_OK) return r;
+    r = initial ? fixture_provision_authority(f, 1U, 1U) : native_join_fixture_provision_authority_binding(f);
+    if (r != UCN_OK) return r;
     memset(&ports, 0, sizeof(ports)); memset(&link, 0, sizeof(link));
     ports.struct_size = sizeof(ports); ports.api_version = UCN_API_VERSION;
     ports.links = &link; ports.link_count = 1U;
@@ -453,6 +458,12 @@ ucn_result_t native_join_fixture_init_with_mtu(native_join_fixture_t *f, bool de
     return UCN_OK;
 }
 
+ucn_result_t native_join_fixture_init_with_mtu(native_join_fixture_t *f, bool device, uint16_t mtu)
+{ return fixture_init(f, device, mtu, false); }
+
+ucn_result_t native_join_fixture_init_initial(native_join_fixture_t *f, bool device, uint16_t mtu)
+{ return fixture_init(f, device, mtu, true); }
+
 ucn_result_t native_join_fixture_init(native_join_fixture_t *f, bool device)
 { return native_join_fixture_init_with_mtu(f, device, UCN_ADAPTER_FRAME_BYTES); }
 
@@ -493,9 +504,10 @@ ucn_result_t native_join_fixture_sign_event(void *context, ucn_i_admission_event
     *next = *previous;
     if (event == 1U) {
         memset(next->authority_principal, 0x22, 16U);
-        next->authority_generation = 3U; next->authority_nonce = UINT64_C(0x3132333435363738);
+        next->authority_generation = f->authority.authority_generation;
+        next->authority_nonce = UINT64_C(0x3132333435363738);
         next->realm_id = 42U; next->authority_address = 9U; next->authority_binding_generation = 1U;
-        next->authority_lease_sequence = 6U; next->authority_lease_duration_us = 8000000U;
+        next->authority_lease_sequence = f->authority.lease_sequence; next->authority_lease_duration_us = 8000000U;
         next->freshness_max_remaining_lease_us = 8000000U;
         memset(next->durable_fence_token, 1, 16U); memset(next->allocation_high_water_digest, 2, 16U);
         memset(next->quorum_config_digest, 3, 32U); memset(next->signer_set_digest, 4, 32U);

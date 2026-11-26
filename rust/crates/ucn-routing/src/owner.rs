@@ -1010,10 +1010,7 @@ impl<const DISCOVERIES: usize, const REVERSE: usize, const ROUTES: usize, const 
     /// # Errors
     /// A pending RREP forwarding proof rejects before any mutation.
     pub fn retire_peer_history(&mut self, link: LinkRef) -> Result<usize> {
-        if self.reverse.iter().any(|s| {
-            s.value
-                .is_some_and(|r| r.upstream == link && r.reply_pending)
-        }) {
+        if !self.peer_history_drained(link) {
             return Err(Error::State);
         }
         let mut count = self.invalidate_peer(link);
@@ -1024,6 +1021,15 @@ impl<const DISCOVERIES: usize, const REVERSE: usize, const ROUTES: usize, const 
             }
         }
         Ok(count)
+    }
+
+    /// Read-only preflight for the physical-proof barrier of exact-peer history retirement.
+    #[must_use]
+    pub fn peer_history_drained(&self, link: LinkRef) -> bool {
+        !self.reverse.iter().any(|s| {
+            s.value
+                .is_some_and(|r| r.upstream == link && r.reply_pending)
+        })
     }
 
     /// 构造与一个已签发 `SoftRoute` 精确绑定的 RERR Payload。

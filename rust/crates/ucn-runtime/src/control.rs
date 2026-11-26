@@ -548,7 +548,38 @@ impl<const Q: usize, const B: usize> ControlCoordinator<Q, B> {
             access,
             plan,
             scratch,
-            Some(replies),
+            Some((replies, false)),
+        )
+    }
+    /// Authenticate a duplicate solely for a retained reply; never admit a new command.
+    #[cfg(all(feature = "native-routed", feature = "peer-reauth"))]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn retry_cached<
+        const S: usize,
+        const R: usize,
+        const W: usize,
+        const C: usize,
+        const F: usize,
+    >(
+        &mut self,
+        security: &mut SecurityOwner<'_, S, R>,
+        provider: &mut impl CryptoProvider,
+        session: SessionHandle,
+        facts: CurrentFacts,
+        access: AccessRequest,
+        plan: OpenPacketPlan<'_>,
+        scratch: &mut SecurityPacketWorkspace<W>,
+        replies: &mut crate::ControlReplies<C, F>,
+    ) -> Result<ControlAdmission> {
+        self.receive_inner(
+            security,
+            provider,
+            session,
+            facts,
+            access,
+            plan,
+            scratch,
+            Some((replies, true)),
         )
     }
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -567,7 +598,7 @@ impl<const Q: usize, const B: usize> ControlCoordinator<Q, B> {
         access: AccessRequest,
         plan: OpenPacketPlan<'_>,
         scratch: &mut SecurityPacketWorkspace<W>,
-        replies: Option<&mut crate::ControlReplies<C, F>>,
+        replies: Option<(&mut crate::ControlReplies<C, F>, bool)>,
     ) -> Result<ControlAdmission> {
         if self.stopped {
             return Err(Error::State);
@@ -609,7 +640,7 @@ impl<const Q: usize, const B: usize> ControlCoordinator<Q, B> {
         if opened.disposition == OpenDisposition::AuthenticatedReplayCandidate {
             let evidence = opened.evidence();
             security.replay_abort(opened.replay)?;
-            if let Some(replies) = replies {
+            if let Some((replies, _)) = replies {
                 if let Some(slot) = self
                     .commands
                     .iter()
@@ -626,6 +657,10 @@ impl<const Q: usize, const B: usize> ControlCoordinator<Q, B> {
                 ));
             }
             return Err(Error::Replay);
+        }
+        if replies.is_some_and(|(_, cached_only)| cached_only) {
+            security.replay_abort(opened.replay)?;
+            return Err(Error::State);
         }
         let Some(index) = self.commands.iter().position(Option::is_none) else {
             security.replay_abort(opened.replay)?;

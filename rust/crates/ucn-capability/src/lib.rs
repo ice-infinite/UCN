@@ -21,8 +21,9 @@ pub use codec::{
     encode_capability_record, encode_capability_summary,
 };
 pub use owner::{
-    CachedPeerCapability, CapabilityConfig, CapabilityOwner, FullCapabilityOwner, HelloDisposition,
-    LiteCapabilityOwner, NanoCapabilityOwner, PeerCapabilityRef,
+    CachedPeerCapability, CapabilityConfig, CapabilityOwner, CapabilityReplacement,
+    FullCapabilityOwner, HelloDisposition, LiteCapabilityOwner, NanoCapabilityOwner,
+    PeerCapabilityRef,
 };
 pub use resolver::{
     ContractCandidate, ContractPlan, ContractResolver, DependencyKind, EffectiveIntent, ProfileAck,
