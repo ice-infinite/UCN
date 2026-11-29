@@ -1,4 +1,5 @@
 #include "internal/ucn_native_capability.h"
+#include "internal/ucn_native_reauth.h"
 #include "internal/ucn_checked.h"
 #include <string.h>
 
@@ -19,16 +20,20 @@ static void binding(ucn_i_security_binding_t *out, const ucn_i_identity_binding_
 
 static bool output_disjoint(const ucn_i_native_capability_t *c, const void *out, size_t bytes)
 {
-    const ucn_i_native_join_config_t *p = &c->config.join_parents->config;
-    return !ucn_i_ranges_overlap(c, sizeof(*c), out, bytes) &&
-        !ucn_i_ranges_overlap(c->config.adapter, sizeof(*c->config.adapter), out, bytes) &&
-        ucn_i_security_borrowed_output_check(c->config.security, out, bytes) == UCN_OK &&
+    const ucn_i_native_join_config_t *p;
+    if(ucn_i_ranges_overlap(c,sizeof(*c),out,bytes) ||
+       ucn_i_ranges_overlap(c->config.adapter,sizeof(*c->config.adapter),out,bytes) ||
+       ucn_i_ranges_overlap(c->config.callback_gate,sizeof(*c->config.callback_gate),out,bytes) ||
+       ucn_i_ranges_overlap(c->config.counter_context,1U,out,bytes) ||
+       ucn_i_security_borrowed_output_check(c->config.security,out,bytes)!=UCN_OK) return false;
+    if(c->config.restart_parents) return !ucn_i_ranges_overlap(c->config.capability_owner,sizeof(*c->config.capability_owner),out,bytes) &&
+        ucn_i_native_reauth_output_safe(c->config.restart_parents,out,bytes);
+    p=&c->config.join_parents->config;
+    return
         !ucn_i_ranges_overlap(c->config.capability_owner, sizeof(*c->config.capability_owner), out, bytes) &&
         !ucn_i_ranges_overlap(c->config.join_parents, sizeof(*c->config.join_parents), out, bytes) &&
         !ucn_i_ranges_overlap(c->config.join_parents->configuration_source,
             sizeof(*c->config.join_parents->configuration_source), out, bytes) &&
-        !ucn_i_ranges_overlap(c->config.callback_gate, sizeof(*c->config.callback_gate), out, bytes) &&
-        !ucn_i_ranges_overlap(c->config.counter_context, 1U, out, bytes) &&
         !ucn_i_ranges_overlap(p->identity, sizeof(*p->identity), out, bytes) &&
         !ucn_i_ranges_overlap(p->identity->domain_rules,
             p->identity->domain_rule_count * sizeof(*p->identity->domain_rules), out, bytes) &&
@@ -59,8 +64,9 @@ static ucn_result_t current(ucn_i_native_capability_t *c, uint64_t now)
         c->config.local_record.link.processing_frame_mtu > UCN_ADAPTER_FRAME_BYTES ||
         c->config.local_record.link.link_frame_mtu < 120U ||
         c->config.local_record.link.processing_frame_mtu < 120U) return UCN_ERR_STATE;
-    r = ucn_i_native_join_bindings_on_link(c->config.join_parents, c->config.link_slot,
-        c->config.physical_peer, c->config.link_generation, now, &c->parents);
+    if(c->config.restart_parents) r=ucn_i_native_reauth_silent_bindings_current(c->config.restart_parents,now,&c->parents);
+    else r=ucn_i_native_join_bindings_on_link(c->config.join_parents,c->config.link_slot,
+        c->config.physical_peer,c->config.link_generation,now,&c->parents);
     if (r != UCN_OK) return r;
     memset(&c->facts, 0, sizeof(c->facts));
     binding(&c->facts.local, &c->parents.local); binding(&c->facts.peer, &c->parents.peer);
@@ -131,11 +137,8 @@ ucn_result_t ucn_i_native_capability_init(ucn_i_native_capability_t *c,
     }
     if (!zero_storage(c, sizeof(*c))) return UCN_ERR_STATE;
     if (!config->adapter || !config->security || !config->capability_owner ||
-        !config->join_parents || !config->callback_gate || !config->reserve_c0 || !config->counter_context ||
-        !config->join_parents->handed_off || config->security->provider_gate != config->callback_gate ||
-        config->join_parents->config.adapter != config->adapter ||
-        config->join_parents->config.security != config->security ||
-        config->join_parents->config.callback_gate != config->callback_gate ||
+        (!!config->join_parents==!!config->restart_parents) || !config->callback_gate || !config->reserve_c0 || !config->counter_context ||
+        config->security->provider_gate != config->callback_gate ||
         config->capability_owner->runtime_instance != config->security->runtime_instance ||
         config->capability_owner->realm_id != config->security->realm_id ||
         config->capability_owner->security_owner_instance != config->security->owner_instance ||
@@ -145,6 +148,21 @@ ucn_result_t ucn_i_native_capability_init(ucn_i_native_capability_t *c,
         !config->physical_peer || !config->link_generation || config->device > 1U || config->has_predecessor > 1U ||
         config->local_record.link.link_instance_generation != config->link_generation)
         return UCN_ERR_CONFIG;
+    if(config->join_parents) {
+        if(!config->join_parents->handed_off || config->join_parents->config.adapter!=config->adapter ||
+           config->join_parents->config.security!=config->security || config->join_parents->config.callback_gate!=config->callback_gate)
+            return UCN_ERR_CONFIG;
+    } else {
+        ucn_i_native_reauth_t *rr=config->restart_parents;
+        if(!rr->config.silent || !ucn_i_native_reauth_output_safe(rr,c,sizeof(*c)) ||
+           rr->ports.adapter!=config->adapter || rr->ports.security!=config->security || rr->ports.callback_gate!=config->callback_gate ||
+           rr->ports.link_index!=config->link_slot || rr->ports.physical_peer!=config->physical_peer ||
+           rr->config.link_generation!=config->link_generation) return UCN_ERR_CONFIG;
+        r=ucn_i_native_reauth_session_current(rr,now,&c->parents);
+        if(r!=UCN_OK || memcmp(&c->parents.session,&config->session,sizeof(config->session))) {
+            memset(c,0,sizeof(*c)); return r!=UCN_OK?r:UCN_ERR_SECURITY;
+        }
+    }
     memset(c, 0, sizeof(*c)); c->config = *config; c->magic = CAP_MAGIC;
     r = ucn_i_capability_digest(&c->config.local_record, c->local_digest);
     if (r == UCN_OK) r = current(c, now);
@@ -152,18 +170,9 @@ ucn_result_t ucn_i_native_capability_init(ucn_i_native_capability_t *c,
     return UCN_OK;
 }
 
-ucn_result_t ucn_i_native_capability_selected(ucn_i_native_capability_t *c, uint64_t now,
-    ucn_i_capability_ref_t *ref, ucn_i_cached_capability_t *cache, ucn_i_profile_select_t *profile)
+static ucn_result_t verify_selected(ucn_i_native_capability_t *c,uint64_t now)
 {
     ucn_result_t r;
-    if (!c || c->magic != CAP_MAGIC || !ref || !cache || !profile ||
-        !output_disjoint(c, ref, sizeof(*ref)) ||
-        !output_disjoint(c, cache, sizeof(*cache)) ||
-        !output_disjoint(c, profile, sizeof(*profile)) ||
-        ucn_i_ranges_overlap(ref, sizeof(*ref), cache, sizeof(*cache)) ||
-        ucn_i_ranges_overlap(ref, sizeof(*ref), profile, sizeof(*profile)) ||
-        ucn_i_ranges_overlap(cache, sizeof(*cache), profile, sizeof(*profile))) return UCN_ERR_ARGUMENT;
-    r = current(c, now); if (r != UCN_OK) return r;
     if (!c->selected_ready) return UCN_ERR_NOT_FOUND;
     r = ucn_i_capability_get(c->config.capability_owner, &c->reference, now, &c->cached);
     if (r != UCN_OK) return r;
@@ -177,6 +186,27 @@ ucn_result_t ucn_i_native_capability_selected(ucn_i_native_capability_t *c, uint
           memcmp(c->profile.local_digest, c->cached.digest, 16U) != 0 ||
           c->profile.peer_generation != c->config.local_record.capability_generation ||
           c->profile.local_generation != c->cached.record.capability_generation))) return UCN_ERR_SECURITY;
+    return UCN_OK;
+}
+ucn_result_t ucn_i_native_capability_validate_selected(ucn_i_native_capability_t *c,uint64_t now)
+{
+    ucn_result_t r=current(c,now);
+    return r==UCN_OK?verify_selected(c,now):r;
+}
+bool ucn_i_native_capability_handoff_idle(const ucn_i_native_capability_t *c)
+{ return c && c->magic==CAP_MAGIC && c->selected_ready && !c->stopped && !c->tx_live && !c->tx_ready &&
+    !c->rx_bitmap && !c->advertise_received_us && !c->pending_control; }
+ucn_result_t ucn_i_native_capability_selected(ucn_i_native_capability_t *c, uint64_t now,
+    ucn_i_capability_ref_t *ref, ucn_i_cached_capability_t *cache, ucn_i_profile_select_t *profile)
+{
+    ucn_result_t r;
+    if (!c || c->magic != CAP_MAGIC || !ref || !cache || !profile ||
+        !output_disjoint(c, ref, sizeof(*ref)) || !output_disjoint(c, cache, sizeof(*cache)) ||
+        !output_disjoint(c, profile, sizeof(*profile)) || ucn_i_ranges_overlap(ref,sizeof(*ref),cache,sizeof(*cache)) ||
+        ucn_i_ranges_overlap(ref,sizeof(*ref),profile,sizeof(*profile)) || ucn_i_ranges_overlap(cache,sizeof(*cache),profile,sizeof(*profile)))
+        return UCN_ERR_ARGUMENT;
+    r=current(c,now); if(r!=UCN_OK) return r;
+    r=verify_selected(c,now); if(r!=UCN_OK) return r;
     *ref = c->reference; *cache = c->cached; *profile = c->profile;
     return UCN_OK;
 }

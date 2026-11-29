@@ -9,7 +9,8 @@ use crate::{
 };
 use ucn_digest::canonical_digest;
 use ucn_types::{
-    Error, HeaderContract, HopProfile, NodeAddress, OriginSecurity, Result, ServiceId,
+    AddressWidth, DeliveryGuarantee, Error, HeaderContract, HopProfile, InteractionRole,
+    NodeAddress, OriginSecurity, PayloadKind, Result, ServiceId, TrafficClass,
 };
 use ucn_wire::CommonHeader;
 
@@ -39,23 +40,58 @@ struct Shape {
     header: CommonHeader,
     source: NodeAddress,
     service: ServiceId,
+    opcode: u16,
 }
 
-fn shape(raw: &[u8], address_width: ucn_types::AddressWidth) -> Result<Shape> {
-    let width = address_width.bytes();
+fn shape(raw: &[u8], address_width: AddressWidth) -> Result<Shape> {
     let header = CommonHeader::decode(raw)?;
-    let prefix = 9 + 2 * width;
     if header.contract != HeaderContract::C1
         || header.origin_security == OriginSecurity::O0
-        || raw.len() < prefix + 16
+        || raw.len() < 9 + 2 * address_width.bytes() + 16
     {
         return Err(Error::Malformed);
     }
     // No payload inspection: an encrypted Control opcode is unavailable here.
     // 不检查载荷：加密的Control Opcode在中继不可见，因此当前只放行Data。
-    if header.payload_kind != ucn_types::PayloadKind::Data {
+    if header.payload_kind != PayloadKind::Data {
         return Err(Error::Unsupported);
     }
+    fields(raw, address_width, header, 0)
+}
+
+fn reauth_shape(raw: &[u8], address_width: AddressWidth) -> Result<Shape> {
+    let header = CommonHeader::decode(raw)?;
+    let prefix = 9 + 2 * address_width.bytes();
+    if header.contract != HeaderContract::C1
+        || header.origin_security != OriginSecurity::O0
+        || header.payload_kind != PayloadKind::Control
+        || header.traffic_class != TrafficClass::Q2
+        || header.delivery != DeliveryGuarantee::BestEffort
+        || !(prefix + 21..=prefix + 84).contains(&raw.len())
+    {
+        return Err(Error::Malformed);
+    }
+    let opcode = u16::from_be_bytes([raw[prefix], raw[prefix + 1]]);
+    let first = crate::ORIGIN_REAUTH_FIRST_OPCODE;
+    let role = match opcode.checked_sub(first) {
+        Some(0 | 2) => InteractionRole::Request,
+        Some(1 | 3) => InteractionRole::Result,
+        _ => return Err(Error::Unsupported),
+    };
+    if header.interaction != role {
+        return Err(Error::Malformed);
+    }
+    fields(raw, address_width, header, opcode)
+}
+
+fn fields(
+    raw: &[u8],
+    address_width: AddressWidth,
+    header: CommonHeader,
+    opcode: u16,
+) -> Result<Shape> {
+    let width = address_width.bytes();
+    let prefix = 9 + 2 * width;
     let address = |offset: usize| {
         raw[offset..offset + width]
             .iter()
@@ -73,6 +109,7 @@ fn shape(raw: &[u8], address_width: ucn_types::AddressWidth) -> Result<Shape> {
         header,
         source,
         service,
+        opcode,
     })
 }
 
@@ -94,7 +131,7 @@ impl<const S: usize, const R: usize> SecurityOwner<'_, S, R> {
             || access.direction != direction
             || access.context_fingerprint != candidate.hop_fingerprint
             || access.service != shape.service
-            || access.protocol_opcode != 0
+            || access.protocol_opcode != shape.opcode
         {
             return Err(Error::Access);
         }
@@ -116,11 +153,43 @@ impl<const S: usize, const R: usize> SecurityOwner<'_, S, R> {
         packet: &[u8],
         work: &mut SecurityPacketWorkspace<B>,
     ) -> Result<C1HopOpened> {
+        self.open_c1_hop_mode(provider, session, facts, access, packet, work, shape)
+    }
+
+    /// Dedicated routed-Origin maintenance ingress, requiring the exact private
+    /// Service/Opcode ACL and the current H1 neighbour. Never authenticates an Origin.
+    /// 独立续期接收，只接受专用服务及控制码和当前 H1 邻居；不代表端到端认证。
+    /// # Errors
+    /// Rejects incorrect header, ACL, tag, link facts or replay state.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_c1_origin_reauth_hop<const B: usize>(
+        &mut self,
+        provider: &mut impl CryptoProvider,
+        session: SessionHandle,
+        facts: CurrentFacts,
+        access: AccessRequest,
+        packet: &[u8],
+        work: &mut SecurityPacketWorkspace<B>,
+    ) -> Result<C1HopOpened> {
+        self.open_c1_hop_mode(provider, session, facts, access, packet, work, reauth_shape)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_c1_hop_mode<const B: usize>(
+        &mut self,
+        provider: &mut impl CryptoProvider,
+        session: SessionHandle,
+        facts: CurrentFacts,
+        access: AccessRequest,
+        packet: &[u8],
+        work: &mut SecurityPacketWorkspace<B>,
+        parse: fn(&[u8], AddressWidth) -> Result<Shape>,
+    ) -> Result<C1HopOpened> {
         let end = packet
             .len()
             .checked_sub(HOP_TRAILER_BYTES)
             .ok_or(Error::Malformed)?;
-        let shape = shape(&packet[..end], self.address_width())?;
+        let shape = parse(&packet[..end], self.address_width())?;
         let c = self.c1_hop_access(session, facts, access, shape, AccessDirection::Inbound)?;
         let sequence = u32::from_be_bytes(
             packet[end..end + 4]
@@ -197,10 +266,35 @@ impl<const S: usize, const R: usize> SecurityOwner<'_, S, R> {
             facts,
             access,
             origin_packet,
-            s.header,
+            s,
             counter,
             work,
             output,
+        )
+    }
+
+    /// Add H1 to a dedicated signed-Origin Reauth control fragment from this local address.
+    /// 为本地发送的专用 Origin 续期控制分片添加 H1。
+    /// # Errors
+    /// Invalid control shape, neighbour, exact ACL or counter state rejects.
+    #[allow(clippy::too_many_arguments)]
+    pub fn wrap_c1_origin_reauth_hop<const B: usize>(
+        &mut self,
+        provider: &mut impl CryptoProvider,
+        session: SessionHandle,
+        facts: CurrentFacts,
+        access: AccessRequest,
+        packet: &[u8],
+        counter: &mut (impl HopSequenceOwner + ?Sized),
+        work: &mut SecurityPacketWorkspace<B>,
+        output: &mut [u8],
+    ) -> Result<usize> {
+        let parsed = reauth_shape(packet, self.address_width())?;
+        if parsed.source != facts.local.address {
+            return Err(Error::Access);
+        }
+        self.seal_c1_hop(
+            provider, session, facts, access, packet, parsed, counter, work, output,
         )
     }
 
@@ -222,21 +316,91 @@ impl<const S: usize, const R: usize> SecurityOwner<'_, S, R> {
         work: &mut SecurityPacketWorkspace<B>,
         output: &mut [u8],
     ) -> Result<usize> {
+        self.forward_c1_hop_mode(
+            provider,
+            opened,
+            inbound,
+            packet,
+            outbound_session,
+            outbound,
+            access,
+            counter,
+            work,
+            output,
+            shape,
+        )
+    }
+
+    /// Replaces H1 and decrements Hop Limit for the exact dedicated control frame.
+    /// 仅替换专用控制帧的 H1、消耗 Hop Limit，正文保持原样。
+    /// # Errors
+    /// Changed bytes, stale neighbor, wrong control mode, TTL, ACL or counter rejects.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_c1_origin_reauth_hop<const B: usize>(
+        &mut self,
+        provider: &mut impl CryptoProvider,
+        opened: &C1HopOpened,
+        inbound: CurrentFacts,
+        packet: &[u8],
+        outbound_session: SessionHandle,
+        outbound: CurrentFacts,
+        access: AccessRequest,
+        counter: &mut (impl HopSequenceOwner + ?Sized),
+        work: &mut SecurityPacketWorkspace<B>,
+        output: &mut [u8],
+    ) -> Result<usize> {
+        self.forward_c1_hop_mode(
+            provider,
+            opened,
+            inbound,
+            packet,
+            outbound_session,
+            outbound,
+            access,
+            counter,
+            work,
+            output,
+            reauth_shape,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_c1_hop_mode<const B: usize>(
+        &mut self,
+        provider: &mut impl CryptoProvider,
+        opened: &C1HopOpened,
+        inbound: CurrentFacts,
+        packet: &[u8],
+        outbound_session: SessionHandle,
+        outbound: CurrentFacts,
+        access: AccessRequest,
+        counter: &mut (impl HopSequenceOwner + ?Sized),
+        work: &mut SecurityPacketWorkspace<B>,
+        output: &mut [u8],
+        parse: fn(&[u8], AddressWidth) -> Result<Shape>,
+    ) -> Result<usize> {
         self.c1_hop_preflight(opened, inbound, packet, work)?;
         if inbound.now_us != outbound.now_us || inbound.local != outbound.local {
             return Err(Error::Argument);
         }
-        let mut h = opened.header;
-        h.hop_limit =
-            ucn_types::HopLimit::new(h.hop_limit.get().checked_sub(1).ok_or(Error::Exhausted)?)
-                .map_err(|_| Error::Exhausted)?;
+        let body = &packet[..packet.len() - 16];
+        let mut parsed = parse(body, self.address_width())?;
+        parsed.header.hop_limit = ucn_types::HopLimit::new(
+            parsed
+                .header
+                .hop_limit
+                .get()
+                .checked_sub(1)
+                .ok_or(Error::Exhausted)?,
+        )
+        .map_err(|_| Error::Exhausted)?;
         self.seal_c1_hop(
             provider,
             outbound_session,
             outbound,
             access,
-            &packet[..packet.len() - 16],
-            h,
+            body,
+            parsed,
             counter,
             work,
             output,
@@ -251,13 +415,12 @@ impl<const S: usize, const R: usize> SecurityOwner<'_, S, R> {
         facts: CurrentFacts,
         access: AccessRequest,
         origin: &[u8],
-        header: CommonHeader,
+        parsed: Shape,
         counter: &mut (impl HopSequenceOwner + ?Sized),
         work: &mut SecurityPacketWorkspace<B>,
         output: &mut [u8],
     ) -> Result<usize> {
-        let s = shape(origin, self.address_width())?;
-        let c = self.c1_hop_access(session, facts, access, s, AccessDirection::Outbound)?;
+        let c = self.c1_hop_access(session, facts, access, parsed, AccessDirection::Outbound)?;
         let n = origin.len().checked_add(16).ok_or(Error::NoSpace)?;
         if n > output.len() || n > B {
             return Err(Error::NoSpace);
@@ -265,7 +428,7 @@ impl<const S: usize, const R: usize> SecurityOwner<'_, S, R> {
         let sequence = counter.preview()?;
         self.preflight_transmit(session, facts, None, None, Some(sequence.get()))?;
         work.packet[..origin.len()].copy_from_slice(origin);
-        header.encode(&mut work.packet);
+        parsed.header.encode(&mut work.packet);
         let aad = build_hop_aad(
             &work.packet[..origin.len()],
             sequence.get(),
@@ -325,6 +488,30 @@ impl<const S: usize, const R: usize> SecurityOwner<'_, S, R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reauth_shape_is_independent_and_cannot_enable_o0_data() {
+        let width = ucn_types::AddressWidth::A1;
+        let mut packet = [0u8; 13 + 2 + 19];
+        packet[..13].copy_from_slice(&[0x61, 0x85, 2, 0, 7, 0, 9, 0, 0x43, 0, 0, 0, 1]);
+        packet[14] = 0x17;
+        let parsed = reauth_shape(&packet, width).unwrap();
+        assert_eq!((parsed.service.get(), parsed.opcode), (0x43, 0x17));
+        assert!(shape(&packet, width).is_err());
+        for (offset, value) in [
+            (0, 0x60),
+            (1, 0x80),
+            (1, 0x89),
+            (1, 0x95),
+            (2, 0x42),
+            (14, 0x16),
+        ] {
+            let mut bad = packet;
+            bad[offset] = value;
+            assert!(reauth_shape(&bad, width).is_err(), "{offset}: {value:02x}");
+        }
+        assert!(reauth_shape(&packet[..packet.len() - 1], width).is_err());
+    }
+
     #[test]
     fn all_address_widths_and_truncated_ciphertexts_are_checked_without_payload_parsing() {
         for width in [

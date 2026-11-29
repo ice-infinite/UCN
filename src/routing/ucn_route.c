@@ -1698,9 +1698,19 @@ ucn_result_t ucn_i_route_invalidate_link(ucn_i_route_owner_t *owner,
     return UCN_OK;
 }
 
-ucn_result_t ucn_i_route_retire_peer_history(
+static bool restart_source(const ucn_i_route_binding_t *a,uint32_t generation,const ucn_i_route_link_ref_t *p,uint32_t old)
+{ return old!=0U && generation==old && binding_equal(a,&p->peer); }
+
+static bool retire_peer_link(const ucn_i_route_link_ref_t *a,const ucn_i_route_link_ref_t *b,uint32_t old)
+{
+    if(!old) return link_equal(a,b);
+    return a->link_id==b->link_id && a->link_generation==b->link_generation && binding_equal(&a->peer,&b->peer);
+}
+
+ucn_result_t ucn_i_route_retire_restart_history(
     ucn_i_route_owner_t *owner,
     const ucn_i_route_link_ref_t *peer,
+    uint32_t old_source_generation,
     uint16_t *retired_out)
 {
     size_t i;
@@ -1718,25 +1728,34 @@ ucn_result_t ucn_i_route_retire_peer_history(
     }
     for (i=0U;i<UCN_I_ROUTE_REVERSE_COUNT;++i) {
         if (owner->reverse[i].occupied != 0U &&
-            link_equal(&owner->reverse[i].upstream,peer) &&
+            (retire_peer_link(&owner->reverse[i].upstream,peer,old_source_generation) ||
+             restart_source(&owner->reverse[i].accepted_request.key.origin,
+               owner->reverse[i].accepted_request.key.origin_session_generation,peer,old_source_generation)) &&
             owner->reverse[i].reply_pending != 0U) {
             owner_unlock(owner); return UCN_ERR_STATE;
         }
     }
     for (i=0U;i<UCN_I_ROUTE_DYNAMIC_COUNT;++i) {
         if (owner->routes[i].occupied != 0U &&
-            link_equal(&owner->routes[i].value.next_hop,peer)) {
+            (retire_peer_link(&owner->routes[i].value.next_hop,peer,old_source_generation) ||
+             restart_source(&owner->routes[i].value.domain.origin,owner->routes[i].value.domain.origin_session_generation,
+               peer,old_source_generation))) {
             memset(&owner->routes[i],0,sizeof(owner->routes[i])); ++count;
         }
     }
     for (i=0U;i<UCN_I_ROUTE_REVERSE_COUNT;++i) {
         if (owner->reverse[i].occupied != 0U &&
-            link_equal(&owner->reverse[i].upstream,peer)) {
+            (retire_peer_link(&owner->reverse[i].upstream,peer,old_source_generation) ||
+             restart_source(&owner->reverse[i].accepted_request.key.origin,
+               owner->reverse[i].accepted_request.key.origin_session_generation,peer,old_source_generation))) {
             clear_reverse_value(&owner->reverse[i]); ++count;
         }
     }
     *retired_out=count; owner_unlock(owner); return UCN_OK;
 }
+
+ucn_result_t ucn_i_route_retire_peer_history(ucn_i_route_owner_t *owner,const ucn_i_route_link_ref_t *peer,uint16_t *out)
+{ return ucn_i_route_retire_restart_history(owner,peer,0U,out); }
 
 ucn_result_t ucn_i_route_make_rerr(ucn_i_route_owner_t *owner,
                                    const ucn_i_route_soft_view_t *route,

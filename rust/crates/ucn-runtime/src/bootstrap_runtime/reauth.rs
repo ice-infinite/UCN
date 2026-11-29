@@ -9,7 +9,7 @@ use ucn_persistence::{PersistenceHandle, PersistenceOwner, RequestState};
 use ucn_security::{
     AclRule, Binding, CryptoProvider, CurrentFacts, DurabilityBase, HandshakeCandidate,
     HandshakeProof, PeerReauthHistory, PeerReauthProvider, PeerReauthRecord, PeerReauthSessionPlan,
-    REAUTH_RECORD_BYTES, REAUTH_SIGN_DOMAIN, SecurityOwner, SessionHandle,
+    REAUTH_RECORD_BYTES, REAUTH_SIGN_DOMAIN, RESTART_WAKE_BYTES, SecurityOwner, SessionHandle,
 };
 use ucn_types::{
     C0TransactionId, DeliveryGuarantee, Error, HeaderContract, HopLimit, HopProfile,
@@ -19,10 +19,14 @@ use ucn_wire::{C0Address, C0Frame, CommonHeader, decode_c0_o0_h0, encode_c0_o0_h
 const PREFIX: usize = 18;
 const MAX_PROOF: usize = 64;
 const LOGICAL: usize = REAUTH_RECORD_BYTES + 1 + MAX_PROOF;
+const WAKE_STAGE: u8 = 4;
 #[cfg(feature = "capability-control")]
 mod capability;
+mod wake;
 #[cfg(feature = "capability-control")]
 pub use capability::ReauthCapabilityConfig;
+#[cfg(feature = "native-routed")]
+pub(crate) use wake::select_restart_reauth_prefix;
 trait Parents {
     fn check(
         &self,
@@ -96,6 +100,12 @@ pub struct PeerReauthPolicy {
     /// 新会话最长时长，独立于握手超时。
     pub session_lifetime_us: u64,
 }
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Attachment {
+    Standard,
+    Cold,
+    Live(SessionHandle),
+}
 /// Fixed one-peer Coordinator, owns signatures, reassembly and physical obligations.
 /// 固定单邻居协调器，持有签名、重组及物理义务。
 pub struct PeerReauthRuntime<'a, 'gate, const B: usize> {
@@ -105,6 +115,12 @@ pub struct PeerReauthRuntime<'a, 'gate, const B: usize> {
     parents: [BindingView; 2],
     authority: AuthorityEpoch,
     policy: PeerReauthPolicy,
+    attachment: Attachment,
+    passive_until: Option<u64>,
+    wake_nonce: u64,
+    wake_link: Option<(u16, u32)>,
+    wake_until: u64,
+    next_admissible_wake: u64,
     base: DurabilityBase,
     record: PeerReauthRecord,
     phase: PeerReauthPhase,
@@ -151,6 +167,10 @@ impl<'a, 'gate, const B: usize> PeerReauthRuntime<'a, 'gate, B> {
             && self.policy.peer_discriminator == discriminator
             && self.handles == parents
     }
+    #[cfg(feature = "native-routed")]
+    pub(crate) fn cold_parent_handles(&self) -> Option<[BindingHandle; 2]> {
+        (self.attachment == Attachment::Cold).then_some(self.handles)
+    }
     /// Both Binding handles must be exact live Identity publications; old sessions/TX fenced/retired.
     /// 双Binding必须是实际Identity发布；旧会话及TX须先围栏、退休。
     /// # Errors
@@ -174,17 +194,160 @@ impl<'a, 'gate, const B: usize> PeerReauthRuntime<'a, 'gate, B> {
         base: DurabilityBase,
         now: u64,
     ) -> Result<Self> {
-        if policy.nonce == 0
+        Self::new_mode(
+            config, policy, adapter, identity, local, remote, security, base, now, None, None,
+        )
+    }
+
+    /// Attach a restarted endpoint to its actual recovered H1 history, without an old live Session.
+    /// # Errors
+    /// Invalid Foundation, identity, fixed role, Link, or Adapter rejects.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_cold<
+        const N: usize,
+        const S: usize,
+        const R: usize,
+        const L: usize,
+        const T: usize,
+        const X: usize,
+    >(
+        config: BootstrapConfig<'gate>,
+        policy: PeerReauthPolicy,
+        adapter: &AdapterOwner<'_, L, T, X, B>,
+        identity: &'a IdentityOwner<'_, N>,
+        local: BindingHandle,
+        remote: BindingHandle,
+        security: &SecurityOwner<'_, S, R>,
+        base: DurabilityBase,
+        now: u64,
+    ) -> Result<Self> {
+        security.check_cold_peer_reauth_history(&base)?;
+        let mut result = Self::new(
+            config, policy, adapter, identity, local, remote, security, base, now,
+        )?;
+        result.attachment = Attachment::Cold;
+        Ok(result)
+    }
+
+    /// Attach a prearmed silent-restart leaf while preserving the exact ACTIVE predecessor.
+    /// Time starts and the product-supplied nonce is pinned at this call. Hosts wanting an
+    /// independently bounded passive interval should use `new_live_passive`.
+    /// # Errors
+    /// Invalid proof of current local history, fixed role, identity or Adapter rejects.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_live<
+        const N: usize,
+        const S: usize,
+        const R: usize,
+        const L: usize,
+        const T: usize,
+        const X: usize,
+    >(
+        config: BootstrapConfig<'gate>,
+        policy: PeerReauthPolicy,
+        adapter: &AdapterOwner<'_, L, T, X, B>,
+        identity: &'a IdentityOwner<'_, N>,
+        local: BindingHandle,
+        remote: BindingHandle,
+        security: &SecurityOwner<'_, S, R>,
+        predecessor: SessionHandle,
+        base: DurabilityBase,
+        now: u64,
+    ) -> Result<Self> {
+        Self::new_mode(
+            config,
+            policy,
+            adapter,
+            identity,
+            local,
+            remote,
+            security,
+            base,
+            now,
+            Some(predecessor),
+            None,
+        )
+    }
+
+    /// Listen on one live peer until a separately configured absolute time. An
+    /// authenticated Wake (initiator role) or Hello (responder role) starts the one
+    /// attempt and requests its nonce; before that no handshake lease is granted.
+    /// Set policy nonce and transaction to zero, and provide a usable freshness Provider.
+    /// # Errors
+    /// Invalid live history, nonzero preseeded freshness, expired listen bound or bad
+    /// configuration rejects.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_live_passive<
+        const N: usize,
+        const S: usize,
+        const R: usize,
+        const L: usize,
+        const T: usize,
+        const X: usize,
+    >(
+        config: BootstrapConfig<'gate>,
+        policy: PeerReauthPolicy,
+        adapter: &AdapterOwner<'_, L, T, X, B>,
+        identity: &'a IdentityOwner<'_, N>,
+        local: BindingHandle,
+        remote: BindingHandle,
+        security: &SecurityOwner<'_, S, R>,
+        predecessor: SessionHandle,
+        base: DurabilityBase,
+        listen_until_us: u64,
+        now: u64,
+    ) -> Result<Self> {
+        Self::new_mode(
+            config,
+            policy,
+            adapter,
+            identity,
+            local,
+            remote,
+            security,
+            base,
+            now,
+            Some(predecessor),
+            Some(listen_until_us),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn new_mode<
+        const N: usize,
+        const S: usize,
+        const R: usize,
+        const L: usize,
+        const T: usize,
+        const X: usize,
+    >(
+        config: BootstrapConfig<'gate>,
+        policy: PeerReauthPolicy,
+        adapter: &AdapterOwner<'_, L, T, X, B>,
+        identity: &'a IdentityOwner<'_, N>,
+        local: BindingHandle,
+        remote: BindingHandle,
+        security: &SecurityOwner<'_, S, R>,
+        base: DurabilityBase,
+        now: u64,
+        live_predecessor: Option<SessionHandle>,
+        passive_until: Option<u64>,
+    ) -> Result<Self> {
+        let bad_freshness = if passive_until.is_some() {
+            live_predecessor.is_none() || policy.nonce != 0 || policy.transaction != 0
+        } else {
+            policy.nonce == 0 || policy.initiator != (policy.transaction != 0)
+        };
+        if bad_freshness
             || policy.peer_discriminator == 0
             || policy.generation == 0
             || policy.session_lifetime_us == 0
             || policy.session_lifetime_us > i64::MAX as u64
             || !(16..=MAX_PROOF).contains(&policy.proof_bytes)
-            || policy.initiator != (policy.transaction != 0)
             || !core::ptr::eq(identity.callback_gate(), config.gate)
             || !core::ptr::eq(security.callback_gate(), config.gate)
-            || !adapter.tx_is_quiescent()
-            || !adapter.rx_is_quiescent()
+            || (live_predecessor.is_none()
+                && (!adapter.tx_is_quiescent() || !adapter.rx_is_quiescent()))
             || config.realm != security.realm()
             || config.width != security.address_width()
             || config.max_attempts < 4
@@ -201,7 +364,12 @@ impl<'a, 'gate, const B: usize> PeerReauthRuntime<'a, 'gate, B> {
         {
             return Err(Error::Config);
         }
-        if !security.peer_is_fenced(prior.local, prior.peer) {
+        if let Some(handle) = live_predecessor {
+            if config.link.instance_generation() != prior.link_generation.get() {
+                return Err(Error::Security);
+            }
+            security.check_live_peer_reauth_candidate(handle, &base, now)?;
+        } else if !security.peer_is_fenced(prior.local, prior.peer) {
             return Err(Error::State);
         }
         let parents = [
@@ -232,9 +400,11 @@ impl<'a, 'gate, const B: usize> PeerReauthRuntime<'a, 'gate, B> {
             .local_deadline_us()
             .min(parents[1].local_deadline_us())
             .min(identity.authority_view(now)?.deadline());
-        let deadline = now
-            .checked_add(config.lifetime_us)
-            .ok_or(Error::Exhausted)?
+        let deadline = passive_until
+            .map_or_else(
+                || now.checked_add(config.lifetime_us).ok_or(Error::Exhausted),
+                Ok,
+            )?
             .min(parent_deadline)
             .min(base.absolute_deadline_us);
         if deadline <= now {
@@ -305,6 +475,12 @@ impl<'a, 'gate, const B: usize> PeerReauthRuntime<'a, 'gate, B> {
             parents,
             authority,
             policy,
+            attachment: live_predecessor.map_or(Attachment::Standard, Attachment::Live),
+            passive_until: passive_until.map(|_| deadline),
+            wake_nonce: 0,
+            wake_link: None,
+            wake_until: 0,
+            next_admissible_wake: 0,
             base,
             record,
             phase: if policy.initiator {
@@ -344,6 +520,64 @@ impl<'a, 'gate, const B: usize> PeerReauthRuntime<'a, 'gate, B> {
             native_acl_blocked: None,
         })
     }
+
+    /// A live leaf may only fence its exact predecessor after the fresh mutual proof.
+    #[must_use]
+    pub fn authenticated_fence_ready(&self, predecessor: SessionHandle) -> bool {
+        self.attachment == Attachment::Live(predecessor)
+            && self.phase == PeerReauthPhase::AwaitDurability
+            && self.work.is_none()
+            && self.session.is_none()
+            && !self.io.failed
+            && !self.io.stopped
+    }
+
+    #[cfg(feature = "native-routed")]
+    pub(crate) fn check_live_fence<
+        const S: usize,
+        const R: usize,
+        const L: usize,
+        const T: usize,
+        const X: usize,
+    >(
+        &self,
+        predecessor: SessionHandle,
+        a: &AdapterOwner<'_, L, T, X, B>,
+        security: &SecurityOwner<'_, S, R>,
+        now: u64,
+    ) -> Result<()> {
+        self.current(a, now)?;
+        if !self.authenticated_fence_ready(predecessor) {
+            return Err(Error::State);
+        }
+        security.check_live_peer_reauth_candidate(predecessor, &self.base, now)
+    }
+
+    #[cfg(feature = "native-routed")]
+    pub(crate) fn abandon_unfenced<const L: usize, const T: usize, const X: usize>(
+        &mut self,
+        predecessor: SessionHandle,
+        a: &mut AdapterOwner<'_, L, T, X, B>,
+        driver: &mut impl TxDriver,
+        now: u64,
+    ) -> Result<bool> {
+        if self.attachment != Attachment::Live(predecessor)
+            || self.work.is_some()
+            || self.session.is_some()
+            || self.io.config.gate.is_active()
+            || now == 0
+            || now < self.io.now
+            || a.link_handle(usize::from(self.io.config.link.slot()))? != self.io.config.link
+        {
+            return Err(Error::State);
+        }
+        self.phase = PeerReauthPhase::Stopped;
+        self.io.stopped = true; // Retire only this leaf's Tx; do not close shared RX.
+        self.outgoing_stage = None;
+        self.assembly_stage = None;
+        self.io.retire_tx(a, driver, now)?;
+        Ok(self.io.tx.is_none())
+    }
     fn current<const L: usize, const T: usize, const X: usize>(
         &self,
         a: &AdapterOwner<'_, L, T, X, B>,
@@ -382,6 +616,43 @@ impl<'a, 'gate, const B: usize> PeerReauthRuntime<'a, 'gate, B> {
         self.callback_generation = next;
         self.callbacks -= 1;
         Ok(lease)
+    }
+    fn begin_passive(
+        &mut self,
+        provider: &mut impl PeerReauthProvider,
+        now: u64,
+        peer_nonce: u64,
+    ) -> Result<()> {
+        let Some(listen_until) = self.passive_until else {
+            return Ok(());
+        };
+        let deadline = now
+            .checked_add(self.io.config.lifetime_us)
+            .ok_or(Error::Exhausted)?
+            .min(listen_until);
+        now.checked_add(self.policy.session_lifetime_us)
+            .ok_or(Error::Exhausted)?;
+        if now >= deadline || self.policy.nonce != 0 {
+            return Err(Error::Timeout);
+        }
+        let lease = self.callback()?;
+        let result = provider.fresh_reauth_nonce();
+        self.io.config.gate.leave(lease)?;
+        let nonce = result?;
+        if nonce == 0 || nonce == peer_nonce {
+            return Err(Error::Replay);
+        }
+        self.policy.nonce = nonce;
+        if self.policy.initiator {
+            self.policy.transaction = nonce;
+            self.record.transaction = nonce;
+            self.record.initiator_nonce = nonce;
+        }
+        self.passive_until = None;
+        self.started = now;
+        self.deadline = deadline;
+        self.base.absolute_deadline_us = deadline;
+        Ok(())
     }
     fn queue(&mut self, provider: &mut impl PeerReauthProvider, stage: u8, now: u64) -> Result<()> {
         if self.io.tx.as_ref().is_some_and(|t| t.token.is_some()) {
@@ -440,7 +711,9 @@ impl<'a, 'gate, const B: usize> PeerReauthRuntime<'a, 'gate, B> {
         now: u64,
     ) -> Result<()> {
         self.current(a, now)?;
-        if self.phase != PeerReauthPhase::Idle {
+        if self.phase != PeerReauthPhase::Idle
+            || (matches!(self.attachment, Attachment::Live(_)) && self.wake_link.is_none())
+        {
             return Err(Error::State);
         }
         self.io.now = now;
@@ -498,9 +771,14 @@ impl<'a, 'gate, const B: usize> PeerReauthRuntime<'a, 'gate, B> {
         now: u64,
     ) -> Result<bool> {
         self.current(a, now)?;
-        let peer = self
-            .io
-            .claim_routed_raw(a, now, Some(self.policy.peer_discriminator))?;
+        let peer = if matches!(self.attachment, Attachment::Live(_))
+            && self.phase != PeerReauthPhase::Established
+        {
+            self.claim_live_reauth(a, now)?
+        } else {
+            self.io
+                .claim_routed_raw(a, now, Some(self.policy.peer_discriminator))?
+        };
         self.receive_staged(peer, p, now)
     }
     #[allow(clippy::too_many_lines)] // One bounded canonical decode and authenticated FSM transition.
@@ -515,6 +793,9 @@ impl<'a, 'gate, const B: usize> PeerReauthRuntime<'a, 'gate, B> {
             self.io.config.width,
             HopProfile::H0,
         )?;
+        if f.opcode == ProtocolOpcode::PeerRestartWake {
+            return self.receive_restart_wake(peer, p, now);
+        }
         let stage = stage(f.opcode)?;
         let (source, dest) = if stage == 0 || stage == 2 {
             (self.record.initiator, self.record.responder)
@@ -592,6 +873,13 @@ impl<'a, 'gate, const B: usize> PeerReauthRuntime<'a, 'gate, B> {
         {
             return Err(Error::Security);
         }
+        if stage == 1
+            && self
+                .wake_link
+                .is_some_and(|expected| expected != r.responder_link)
+        {
+            return Err(Error::Security);
+        }
         let message = Self::sign_message(r)?;
         let mut proof = [0; MAX_PROOF];
         proof[..self.policy.proof_bytes]
@@ -611,6 +899,11 @@ impl<'a, 'gate, const B: usize> PeerReauthRuntime<'a, 'gate, B> {
         }
         match (self.phase, stage) {
             (PeerReauthPhase::AwaitHello, 0) => {
+                let was_passive = self.passive_until.is_some();
+                if let Err(error) = self.begin_passive(p, now, r.initiator_nonce) {
+                    self.io.failed = true;
+                    return Err(error);
+                }
                 let original = self.record;
                 let mut next = r;
                 let prior = self.base.previous_session().ok_or(Error::State)?;
@@ -647,6 +940,7 @@ impl<'a, 'gate, const B: usize> PeerReauthRuntime<'a, 'gate, B> {
                 self.record = next;
                 if let Err(e) = self.queue(p, 1, now) {
                     self.record = original;
+                    self.io.failed |= was_passive;
                     return Err(e);
                 }
                 self.phase = PeerReauthPhase::AwaitResponse;
@@ -842,7 +1136,12 @@ impl<'a, 'gate, const B: usize> PeerReauthRuntime<'a, 'gate, B> {
         if self.io.tx.as_ref().is_some_and(|t| t.token.is_some()) {
             return Ok(false);
         }
-        let n = REAUTH_RECORD_BYTES + 1 + self.policy.proof_bytes;
+        let n = (if stage == WAKE_STAGE {
+            RESTART_WAKE_BYTES
+        } else {
+            REAUTH_RECORD_BYTES
+        }) + 1
+            + self.policy.proof_bytes;
         let chunk = chunk();
         let count = n.div_ceil(chunk);
         if self
@@ -875,16 +1174,22 @@ impl<'a, 'gate, const B: usize> PeerReauthRuntime<'a, 'gate, B> {
             let offset = usize::from(self.part) * chunk;
             let len = (n - offset).min(chunk);
             let mut body = [0; 98];
-            let body_bytes = ucn_security::encode_peer_reauth_fragment(
-                ucn_security::PeerReauthFragment {
-                    stage,
-                    index: self.part,
-                    total_bytes: u16::try_from(n).map_err(|_| Error::Config)?,
-                    transaction: self.record.transaction,
-                    data: &self.outgoing[offset..offset + len],
+            let fragment = ucn_security::PeerReauthFragment {
+                stage,
+                index: self.part,
+                total_bytes: u16::try_from(n).map_err(|_| Error::Config)?,
+                transaction: if stage == WAKE_STAGE {
+                    self.wake_nonce
+                } else {
+                    self.record.transaction
                 },
-                &mut body,
-            )?;
+                data: &self.outgoing[offset..offset + len],
+            };
+            let body_bytes = if stage == WAKE_STAGE {
+                ucn_security::encode_peer_restart_wake_fragment(fragment, &mut body)?
+            } else {
+                ucn_security::encode_peer_reauth_fragment(fragment, &mut body)?
+            };
             let (source, destination) = if stage == 0 || stage == 2 {
                 (self.record.initiator, self.record.responder)
             } else {
@@ -906,7 +1211,7 @@ impl<'a, 'gate, const B: usize> PeerReauthRuntime<'a, 'gate, B> {
                     destination: C0Address::Bound(destination.address),
                     source_binding_generation: source.generation,
                     destination_binding_generation: destination.generation,
-                    transaction_id: C0TransactionId::new(self.record.transaction)?,
+                    transaction_id: C0TransactionId::new(fragment.transaction)?,
                     opcode: opcode(stage)?,
                     payload: &body[..body_bytes],
                 },
@@ -1128,6 +1433,7 @@ fn opcode(stage: u8) -> Result<ProtocolOpcode> {
         1 => Ok(ProtocolOpcode::PeerReauthChallenge),
         2 => Ok(ProtocolOpcode::PeerReauthResponse),
         3 => Ok(ProtocolOpcode::PeerSessionAccept),
+        WAKE_STAGE => Ok(ProtocolOpcode::PeerRestartWake),
         _ => Err(Error::Malformed),
     }
 }
@@ -1141,7 +1447,7 @@ fn stage(op: ProtocolOpcode) -> Result<u8> {
     }
 }
 fn role(stage: u8) -> InteractionRole {
-    if stage == 0 || stage == 2 {
+    if stage == 0 || stage == 2 || stage == WAKE_STAGE {
         InteractionRole::Request
     } else {
         InteractionRole::Result

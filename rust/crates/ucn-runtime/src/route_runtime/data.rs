@@ -27,9 +27,21 @@ use ucn_types::{
 };
 use ucn_wire::CommonHeader;
 mod endpoint;
+#[cfg(feature = "native-routed")]
+pub(crate) use endpoint::NativeOriginLineage;
+#[cfg(feature = "native-routed")]
+mod matching;
 mod neighbor;
 #[cfg(feature = "native-routed")]
 pub(crate) use neighbor::NativeLineage;
+#[cfg(all(feature = "native-routed", feature = "peer-reauth"))]
+pub use neighbor::RoutedColdH1Permit;
+#[cfg(all(feature = "native-routed", feature = "peer-reauth"))]
+mod origin_control;
+#[cfg(all(feature = "native-routed", feature = "peer-reauth"))]
+pub(crate) use origin_control::OriginControlParents;
+#[cfg(all(feature = "native-routed", feature = "peer-reauth"))]
+pub use origin_control::{RoutedOriginControlPolicy, RoutedOriginControlRoute};
 
 const SCHEDULE: [usize; 12] = [0, 0, 0, 0, 0, 0, 1, 1, 1, 2, 2, 3];
 
@@ -66,6 +78,17 @@ pub trait RoutedCounterBank: PeerCounterBank {
     /// # Errors
     /// Missing/retired/exhausted Session rejects.
     fn origin(&mut self, session: SessionHandle) -> Result<&mut dyn OriginSequenceOwner>;
+    /// Reserve exactly one fresh Origin sequence owner for a real active successor.
+    /// Do not rotate a Hop counter, alter `previous`, or reset an existing binding.
+    /// # Errors
+    /// Missing capacity or an unsupported policy rejects the install.
+    fn bind_routed_origin_successor(
+        &mut self,
+        _previous: SessionHandle,
+        _successor: SessionHandle,
+    ) -> Result<()> {
+        Err(Error::Unsupported)
+    }
 }
 /// Fixed product limits; no frame-format choices exposed to an ordinary send.
 /// 固定产品上限，普通发送不需要选择报文格式。
@@ -97,6 +120,14 @@ pub struct DatagramEndpointHandle {
     generation: u32,
 }
 impl DatagramEndpointHandle {
+    #[cfg(all(test, feature = "native-routed"))]
+    pub(crate) const fn fixture(slot: usize) -> Self {
+        Self {
+            owner: 1,
+            slot,
+            generation: 1,
+        }
+    }
     /// Process-local owner; not an on-wire authorization credential.
     #[must_use]
     pub const fn owner_instance(self) -> u32 {
@@ -136,6 +167,10 @@ struct Endpoint {
     policy: DatagramEndpointPolicy,
     session_generation: ucn_types::PeerSessionGeneration,
     protection: OriginSecurity,
+    #[cfg(feature = "native-routed")]
+    hop_profile: HopProfile,
+    #[cfg(feature = "native-routed")]
+    origin_key_generations: [u32; 2],
     fenced: bool,
     negotiated_payload_cap: Option<usize>,
 }
@@ -162,6 +197,16 @@ pub struct DatagramTxHandle {
     owner: u32,
     slot: usize,
     generation: u32,
+}
+#[cfg(all(test, feature = "native-routed"))]
+impl DatagramTxHandle {
+    pub(crate) const fn fixture(slot: usize, generation: u32) -> Self {
+        Self {
+            owner: 1,
+            slot,
+            generation,
+        }
+    }
 }
 /// Local outcome only, never an end-to-end receipt. 仅本地结果，不冒充端到端回执。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -304,6 +349,16 @@ pub struct RoutedNode<
     routes: RouteOwner<D, V, RR, SS>,
     config: DatagramConfig,
     endpoints: [Option<Endpoint>; E],
+    #[cfg(feature = "native-routed")]
+    pub(crate) matches: &'static [crate::TypeMatchStorage],
+    #[cfg(all(feature = "native-routed", feature = "peer-reauth"))]
+    origin_control: Option<RoutedOriginControlRoute>,
+    #[cfg(all(feature = "native-routed", feature = "peer-reauth"))]
+    origin_control_inbound: Option<origin_control::OriginControlInbound>,
+    #[cfg(all(feature = "native-routed", feature = "peer-reauth"))]
+    origin_control_transmit: Option<origin_control::OriginControlTransmit>,
+    #[cfg(all(feature = "native-routed", feature = "peer-reauth"))]
+    origin_control_sequence: u32,
     endpoint_generations: [u32; E],
     jobs: [DataSlot<B>; Q],
     app: [AppSlot<B>; A],
@@ -312,6 +367,8 @@ pub struct RoutedNode<
     pending_rx: Option<RxView>,
     #[cfg(all(feature = "native-routed", feature = "peer-reauth"))]
     reserved_rx_peer: Option<(LinkHandle, u32, Option<ucn_types::AddressWidth>)>,
+    #[cfg(all(feature = "native-routed", feature = "peer-reauth"))]
+    reserved_restart_rx: Option<(LinkHandle, u32, ucn_types::AddressWidth)>,
     cursor: usize,
     prepare_cursor: usize,
     retire_cursor: usize,
@@ -367,6 +424,16 @@ impl<
             routes: RouteOwner::new(routes, first_discovery)?,
             config,
             endpoints: [None; E],
+            #[cfg(feature = "native-routed")]
+            matches: &[],
+            #[cfg(all(feature = "native-routed", feature = "peer-reauth"))]
+            origin_control: None,
+            #[cfg(all(feature = "native-routed", feature = "peer-reauth"))]
+            origin_control_inbound: None,
+            #[cfg(all(feature = "native-routed", feature = "peer-reauth"))]
+            origin_control_transmit: None,
+            #[cfg(all(feature = "native-routed", feature = "peer-reauth"))]
+            origin_control_sequence: 0,
             endpoint_generations: [0; E],
             jobs: [const { DataSlot::EMPTY }; Q],
             app: [const { AppSlot::EMPTY }; A],
@@ -375,6 +442,8 @@ impl<
             pending_rx: None,
             #[cfg(all(feature = "native-routed", feature = "peer-reauth"))]
             reserved_rx_peer: None,
+            #[cfg(all(feature = "native-routed", feature = "peer-reauth"))]
+            reserved_restart_rx: None,
             cursor: 0,
             prepare_cursor: 0,
             retire_cursor: 0,
@@ -527,6 +596,13 @@ impl<
         now: u64,
     ) -> Result<DatagramEndpointHandle> {
         self.clock(now, false)?;
+        #[cfg(all(feature = "native-routed", feature = "peer-reauth"))]
+        if self
+            .origin_control
+            .is_some_and(|c| c.service == policy.service)
+        {
+            return Err(Error::Policy);
+        }
         let endpoint = self.make_endpoint(
             session,
             facts,
@@ -621,6 +697,13 @@ impl<
             policy,
             session_generation: view.session_generation,
             protection: view.origin_security,
+            #[cfg(feature = "native-routed")]
+            hop_profile: view.hop_profile,
+            #[cfg(feature = "native-routed")]
+            origin_key_generations: [
+                security.outbound_key_generation(session, facts)?,
+                security.inbound_key_generation(session, facts)?,
+            ],
             fenced: false,
             negotiated_payload_cap: None,
         })
@@ -782,13 +865,22 @@ impl<
         security: &SecurityOwner<'_, S, R>,
         direction: AccessDirection,
     ) -> Result<AccessRequest> {
+        Self::hop_request_for(p, service, 0, security, direction)
+    }
+    fn hop_request_for<const S: usize, const R: usize>(
+        p: &RegisteredNeighbor,
+        service: ServiceId,
+        protocol_opcode: u16,
+        security: &SecurityOwner<'_, S, R>,
+        direction: AccessDirection,
+    ) -> Result<AccessRequest> {
         Ok(AccessRequest {
             session: p.peer.session,
             context_fingerprint: security
                 .context_fingerprints(p.peer.session, p.peer.facts)?
                 .1,
             service,
-            protocol_opcode: 0,
+            protocol_opcode,
             direction,
         })
     }
@@ -841,7 +933,12 @@ impl<
                 return Err(err);
             }
         };
-        let frame_bytes = 9 + 2 * self.control.config.width.bytes() + job.payload_bytes + 32;
+        let overhead = 9 + 2 * self.control.config.width.bytes() + 32;
+        #[cfg(feature = "native-routed")]
+        let path_bytes =
+            overhead + self.match_route_payload(endpoint_handle, slot, job.payload_bytes);
+        #[cfg(not(feature = "native-routed"))]
+        let path_bytes = overhead + job.payload_bytes;
         // An exact registered neighbour proves a direct path, not an RREQ hint.
         // Otherwise require the complete RREP receipt for this Origin domain.
         // 精确登记邻居证明直连路径；非邻居必须有本Origin域的完整RREP回执。
@@ -854,7 +951,7 @@ impl<
         } else {
             match self.route(self.route_domain(&endpoint), now) {
                 Ok(resolved)
-                    if usize::from(resolved.path_frame_mtu()) >= frame_bytes
+                    if usize::from(resolved.path_frame_mtu()) >= path_bytes
                         && self
                             .control
                             .receipts
@@ -873,7 +970,7 @@ impl<
                         adapter,
                         endpoint.facts.peer.address,
                         self.config.required_capability_bits,
-                        u16::try_from(frame_bytes).map_err(|_| Error::NoSpace)?,
+                        u16::try_from(path_bytes).map_err(|_| Error::NoSpace)?,
                         now,
                     ) {
                         Ok(_)
@@ -894,7 +991,7 @@ impl<
             self.finish(slot, DatagramOutcome::Failed(Error::Unsupported));
             return Err(Error::Unsupported);
         }
-        if frame_bytes > usize::from(peer.link.frame_mtu()) {
+        if path_bytes > usize::from(peer.link.frame_mtu()) {
             self.finish(slot, DatagramOutcome::Failed(Error::NoSpace));
             return Err(Error::NoSpace);
         }
@@ -1036,12 +1133,8 @@ impl<
         let width = self.control.config.width;
         let w = width.bytes();
         let prefix = 9 + 2 * w;
-        if bytes.len() < prefix + 32
+        if bytes.len() < prefix + 16
             || header.contract != HeaderContract::C1
-            || header.payload_kind != PayloadKind::Data
-            || header.interaction != InteractionRole::OneWay
-            || header.delivery != DeliveryGuarantee::BestEffort
-            || header.traffic_class == TrafficClass::Q0
             || claim.meta.timestamp_us == 0
             || claim.meta.timestamp_us > now
         {
@@ -1059,6 +1152,19 @@ impl<
                 .try_into()
                 .map_err(|_| Error::Malformed)?,
         ))?;
+        #[cfg(all(feature = "native-routed", feature = "peer-reauth"))]
+        let control = self.origin_control_packet(header, source, destination, service, bytes)?;
+        #[cfg(not(all(feature = "native-routed", feature = "peer-reauth")))]
+        let control: Option<(u16, [Binding; 2])> = None;
+        if control.is_none()
+            && (bytes.len() < prefix + 32
+                || header.payload_kind != PayloadKind::Data
+                || header.interaction != InteractionRole::OneWay
+                || header.delivery != DeliveryGuarantee::BestEffort
+                || header.traffic_class == TrafficClass::Q0)
+        {
+            return Err(Error::Malformed);
+        }
         let sequence = OriginSequence::new(u32::from_be_bytes(
             bytes[prefix - 4..prefix]
                 .try_into()
@@ -1078,14 +1184,29 @@ impl<
         let p = self
             .control
             .peer_now(incoming, identity, security, caps, adapter, now)?;
-        let hop = security.open_c1_hop(
-            crypto,
-            p.peer.session,
-            p.peer.facts,
-            Self::hop_request(&p, service, security, AccessDirection::Inbound)?,
-            bytes,
-            scratch,
+        let access = Self::hop_request_for(
+            &p,
+            service,
+            control.map_or(0, |c| c.0),
+            security,
+            AccessDirection::Inbound,
         )?;
+        #[cfg(all(feature = "native-routed", feature = "peer-reauth"))]
+        let hop = if control.is_some() {
+            security.open_c1_origin_reauth_hop(
+                crypto,
+                p.peer.session,
+                p.peer.facts,
+                access,
+                bytes,
+                scratch,
+            )?
+        } else {
+            security.open_c1_hop(crypto, p.peer.session, p.peer.facts, access, bytes, scratch)?
+        };
+        #[cfg(not(all(feature = "native-routed", feature = "peer-reauth")))]
+        let hop =
+            security.open_c1_hop(crypto, p.peer.session, p.peer.facts, access, bytes, scratch)?;
         let mut pending = Some(hop);
         let result = (|| {
             let deadline = claim
@@ -1094,6 +1215,28 @@ impl<
                 .checked_add(self.config.lifetime_us)
                 .ok_or(Error::Exhausted)?;
             if destination == self.routes.config().local.address {
+                #[cfg(all(feature = "native-routed", feature = "peer-reauth"))]
+                if let Some((opcode, [sender, receiver])) = control {
+                    if self.origin_control_inbound.is_some()
+                        || receiver != p.peer.facts.local
+                        || now >= deadline
+                    {
+                        return Err(Error::NoSpace);
+                    }
+                    let payload = &self.raw[prefix + 2..claim.frame_bytes - 16];
+                    let fragment = origin_control::OriginControlInbound::decode_payload(payload)?;
+                    if ucn_security::ORIGIN_REAUTH_FIRST_OPCODE + u16::from(fragment.stage)
+                        != opcode
+                    {
+                        return Err(Error::Malformed);
+                    }
+                    let message = origin_control::OriginControlInbound::new(
+                        sender, receiver, payload, deadline,
+                    )?;
+                    security.commit_c1_hop(pending.take().ok_or(Error::State)?, p.peer.facts)?;
+                    self.origin_control_inbound = Some(message);
+                    return Ok(());
+                }
                 let mut selected = None;
                 for (i, e) in self.endpoints.iter().enumerate() {
                     if e.is_some_and(|e| {
@@ -1165,6 +1308,32 @@ impl<
                 }
                 security.replay_commit(opened.replay, e.facts)?;
                 security.commit_c1_hop(pending.take().ok_or(Error::State)?, p.peer.facts)?;
+                #[cfg(feature = "native-routed")]
+                for row in self.matches {
+                    let ctx = row.context.get().ok_or(Error::State)?;
+                    if ctx.control == h {
+                        row.accept(
+                            header.traffic_class,
+                            &self.app[slot].bytes[..opened.payload_bytes],
+                            now,
+                        );
+                        // Multiple business relations can share the same peer's private control lane.
+                        continue;
+                    }
+                    if ctx.data.slot() == h.slot()
+                        && (ctx.data != h || !row.admits(false, now, opened.payload_bytes))
+                    {
+                        return Err(Error::Access);
+                    }
+                }
+                #[cfg(feature = "native-routed")]
+                if self
+                    .matches
+                    .iter()
+                    .any(|row| row.context.get().is_some_and(|c| c.private == service))
+                {
+                    return Ok(());
+                }
                 self.app[slot].value = Some(AppMessage {
                     endpoint: h,
                     origin: e.facts.peer,
@@ -1180,6 +1349,11 @@ impl<
                 self.stats.rx_accepted = self.stats.rx_accepted.saturating_add(1);
             } else {
                 let route = self.forward_route(source, destination, now)?;
+                if let Some((_, [sender, receiver])) = control {
+                    if route.domain().origin != sender || route.domain().destination != receiver {
+                        return Err(Error::Access);
+                    }
+                }
                 let outgoing = self.current_route(route, now)?;
                 if incoming == outgoing {
                     return Err(Error::Access);
@@ -1201,8 +1375,43 @@ impl<
                     .generation
                     .checked_add(1)
                     .ok_or(Error::Exhausted)?;
-                let access = Self::hop_request(&out, service, security, AccessDirection::Outbound)?;
+                let access = Self::hop_request_for(
+                    &out,
+                    service,
+                    control.map_or(0, |c| c.0),
+                    security,
+                    AccessDirection::Outbound,
+                )?;
                 let (_, hop_counter) = counters.counters(out.peer.session)?;
+                #[cfg(all(feature = "native-routed", feature = "peer-reauth"))]
+                let length = if control.is_some() {
+                    security.forward_c1_origin_reauth_hop(
+                        crypto,
+                        pending.as_ref().ok_or(Error::State)?,
+                        p.peer.facts,
+                        &self.raw[..claim.frame_bytes],
+                        out.peer.session,
+                        out.peer.facts,
+                        access,
+                        hop_counter,
+                        scratch,
+                        &mut self.jobs[i].bytes,
+                    )?
+                } else {
+                    security.forward_c1_hop(
+                        crypto,
+                        pending.as_ref().ok_or(Error::State)?,
+                        p.peer.facts,
+                        &self.raw[..claim.frame_bytes],
+                        out.peer.session,
+                        out.peer.facts,
+                        access,
+                        hop_counter,
+                        scratch,
+                        &mut self.jobs[i].bytes,
+                    )?
+                };
+                #[cfg(not(all(feature = "native-routed", feature = "peer-reauth")))]
                 let length = security.forward_c1_hop(
                     crypto,
                     pending.as_ref().ok_or(Error::State)?,
@@ -1274,7 +1483,18 @@ impl<
                 Some((link, locator, None)) => {
                     adapter.rx_claim_except(&mut self.raw, (link, locator))
                 }
-                None => adapter.rx_claim(&mut self.raw),
+                None => {
+                    if let Some((link, locator, width)) = self.reserved_restart_rx {
+                        adapter.rx_claim_prefix(&mut self.raw, |peer, prefix| {
+                            peer != (link, locator)
+                                || !crate::bootstrap_runtime::select_restart_reauth_prefix(
+                                    prefix, width,
+                                )
+                        })
+                    } else {
+                        adapter.rx_claim(&mut self.raw)
+                    }
+                }
             };
             #[cfg(not(all(feature = "native-routed", feature = "peer-reauth")))]
             let claim = adapter.rx_claim(&mut self.raw);
@@ -1394,6 +1614,8 @@ impl<
                     .control
                     .peer_now(peer, identity, security, caps, adapter, now)?;
                 if let Some(h) = j.endpoint {
+                    #[cfg(feature = "native-routed")]
+                    self.check_match_submit(h, i, now)?;
                     let e = self.endpoint_now(h, identity, security, now)?;
                     if j.route.is_none() && e.facts.peer != p.peer.facts.peer {
                         return Err(Error::Access);
@@ -1409,8 +1631,39 @@ impl<
                         .try_into()
                         .map_err(|_| Error::State)?,
                 ))?;
+                #[cfg(all(feature = "native-routed", feature = "peer-reauth"))]
+                let opcode = if self.jobs[i].bytes[1] & 3 == PayloadKind::Control as u8 {
+                    let bytes = &self.jobs[i].bytes[..j.frame_bytes];
+                    let route = j.route.ok_or(Error::State)?;
+                    if route.domain().origin == self.routes.config().local {
+                        let tx = self.origin_control_transmit.as_ref().ok_or(Error::State)?;
+                        if tx.handle.slot != i || tx.handle.generation != self.jobs[i].generation {
+                            return Err(Error::State);
+                        }
+                        tx.parents.check(identity, now)?;
+                    }
+                    self.origin_control_packet(
+                        CommonHeader::decode(bytes)?,
+                        route.domain().origin.address,
+                        route.domain().destination.address,
+                        service,
+                        bytes,
+                    )?
+                    .ok_or(Error::Access)?
+                    .0
+                } else {
+                    0
+                };
+                #[cfg(not(all(feature = "native-routed", feature = "peer-reauth")))]
+                let opcode = 0;
                 security.authorize(
-                    Self::hop_request(&p, service, security, AccessDirection::Outbound)?,
+                    Self::hop_request_for(
+                        &p,
+                        service,
+                        opcode,
+                        security,
+                        AccessDirection::Outbound,
+                    )?,
                     p.peer.facts,
                 )?;
                 if j.frame_bytes > usize::from(p.link.frame_mtu()) {
@@ -1431,6 +1684,20 @@ impl<
                 };
                 let result =
                     adapter.tx_submit(token, &self.jobs[i].bytes[..j.frame_bytes], &mut gated);
+                #[cfg(feature = "native-routed")]
+                if j.tracked
+                    && result
+                        .is_ok_and(|v| matches!(v.state, TxState::Submitted | TxState::Completed))
+                {
+                    let receipt = DatagramTxHandle {
+                        owner: self.control.config.owner,
+                        slot: i,
+                        generation: self.jobs[i].generation,
+                    };
+                    for row in self.matches {
+                        row.submitted(receipt);
+                    }
+                }
                 j.token = Some(token);
                 j.attempts += 1;
                 j.due = due;
@@ -1724,6 +1991,10 @@ impl<
             return Err(Error::State);
         }
         self.control.stop(adapter)?;
+        #[cfg(all(feature = "native-routed", feature = "peer-reauth"))]
+        {
+            self.origin_control_inbound = None;
+        }
         self.stopped = true;
         Ok(())
     }

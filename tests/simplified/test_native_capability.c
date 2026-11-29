@@ -23,6 +23,7 @@ static int capability_first_not_submitted;
 #ifdef UCN_MIXED_NATIVE_FIXTURE
 static bool mixed_route_control, mixed_multiple_services, mixed_deny_second, mixed_recover_second, mixed_fresh;
 static bool mixed_reopen;
+static bool mixed_msg_m6, mixed_msg_one_way, mixed_msg_small;
 #endif
 static ucn_i_security_acl_rule_t device_rules[64], authority_rules[64];
 static ucn_result_t fill_capability_policy(ucn_i_security_acl_rule_t *rules,
@@ -46,6 +47,9 @@ static ucn_result_t fill_capability_policy(ucn_i_security_acl_rule_t *rules,
         }
     for (service = 1U; service <= service_count; ++service)
       for (layer = 0U; layer < 2U; ++layer) for (direction = 1U; direction <= 2U; ++direction) {
+#ifdef UCN_MIXED_NATIVE_FIXTURE
+        if (mixed_msg_one_way && service == 1U && direction == UCN_I_SECURITY_ACCESS_INBOUND) continue;
+#endif
         ucn_i_security_acl_rule_t *r = &rules[n++];
         memset(r, 0, sizeof(*r)); memcpy(r->peer_principal, candidate->peer.principal, 16U);
         r->peer_binding_generation = candidate->peer.binding_generation; r->service_id = service;
@@ -535,6 +539,9 @@ static int start_capability(bool is_device, uint16_t mtu, uint64_t now)
     cfg.local_record.peer.feature_bits = UCN_I_CAPABILITY_REQUIRED_BASE_FEATURES;
     cfg.local_record.peer.hop_suite_bits = 2U; cfg.local_record.peer.e2e_suite_bits = 2U;
     cfg.local_record.peer.max_message_class = UCN_I_MESSAGE_T512;
+#ifdef UCN_MIXED_NATIVE_FIXTURE
+    if (mixed_msg_small) cfg.local_record.peer.max_message_class = UCN_I_MESSAGE_T32;
+#endif
     cfg.local_record.peer.max_rx_window = 16U; cfg.local_record.peer.max_concurrent_transfers = 2U;
     cfg.requirements.minimum_rx_window = 1U; cfg.requirements.minimum_concurrent_transfers = 1U;
     REQUIRE(ucn_i_native_capability_init(is_device ? &cap : &peer_cap, &cfg, now) == UCN_OK);
@@ -1365,7 +1372,10 @@ int main(int argc, char **argv) {
     mixed_deny_second = mixed_recover_second || (argc == 5 && (strcmp(argv[1], "mixed-native-multi-deny") == 0 ||
         strcmp(argv[1], "mixed-native-multi-fresh-denied") == 0 ||
         strcmp(argv[1], "mixed-native-multi-reopen-denied") == 0));
-    mixed_multiple_services = mixed_fresh || mixed_deny_second || (argc == 5 && strcmp(argv[1], "mixed-native-multi") == 0);
+    mixed_msg_one_way = argc == 5 && strcmp(argv[1], "mixed-native-msg-one-way") == 0;
+    mixed_msg_small = argc == 5 && strcmp(argv[1], "mixed-native-msg-t32") == 0;
+    mixed_msg_m6 = mixed_msg_one_way || mixed_msg_small || (argc == 5 && strcmp(argv[1], "mixed-native-msg") == 0);
+    mixed_multiple_services = mixed_msg_m6 || mixed_fresh || mixed_deny_second || (argc == 5 && strcmp(argv[1], "mixed-native-multi") == 0);
     native = mixed_multiple_services || (argc == 5 && strcmp(argv[1], "mixed-native") == 0);
     mixed_route_control = native;
 #endif

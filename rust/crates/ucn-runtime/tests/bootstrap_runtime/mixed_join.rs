@@ -404,6 +404,18 @@ fn join_and_capability(
         } else {
             acl
         };
+        #[cfg(all(feature = "peer-reauth", feature = "native-routed"))]
+        let acl = if native.is_some_and(native_test::Case::one_way) {
+            acl.into_iter()
+                .filter(|rule| {
+                    rule.service != service
+                        || rule.protocol_opcode != 0
+                        || rule.direction != AccessDirection::Outbound
+                })
+                .collect()
+        } else {
+            acl
+        };
         let acl = Box::leak(acl.into_boxed_slice());
         #[cfg(feature = "peer-reauth")]
         let successor_acl = &*Box::leak(Box::new(std::array::from_fn(|_| {
@@ -508,14 +520,27 @@ fn join_and_capability(
         writeln!(c.input, "C {now}").unwrap();
         c.input.flush().unwrap();
         assert_eq!(c.line().trim(), "HANDOFF");
+        let capability_record = capability_join::record(generation, u32::from(mtu));
+        let requirements = capability_join::requirements();
+        #[cfg(all(feature = "peer-reauth", feature = "native-routed"))]
+        let (capability_record, requirements) =
+            if native.is_some_and(native_test::Case::small_class) {
+                let mut record = capability_record;
+                record.peer.max_message_class = MessageClass::T32;
+                let mut required = requirements;
+                required.minimum_message_class = MessageClass::T32;
+                (record, required)
+            } else {
+                (capability_record, requirements)
+            };
         let (mut runtime, mut peer) = join
             .handoff_capability(
                 &adapter,
                 &identity,
                 &security,
                 42,
-                capability_join::record(generation, u32::from(mtu)),
-                capability_join::requirements(),
+                capability_record,
+                requirements,
                 service,
                 100_000,
                 1000,
@@ -548,9 +573,13 @@ fn join_and_capability(
                     assert_eq!(cp, if c_device { rp.reverse() } else { rp });
                     #[cfg(all(feature = "peer-reauth", feature = "native-routed"))]
                     if let Some(case) = native {
-                        let local = capability_join::record(generation, u32::from(mtu));
-                        let (caps, reference) =
-                            native_test::initial_cache(&runtime, peer, &security, &adapter, local);
+                        let (caps, reference) = native_test::initial_cache(
+                            &runtime,
+                            peer,
+                            &security,
+                            &adapter,
+                            capability_record,
+                        );
                         native_test::exercise(
                             &mut c,
                             config,

@@ -9,7 +9,11 @@
 #define UCN_I_NATIVE_NEIGHBORS 4U
 #define UCN_I_NATIVE_FORWARD_DOMAINS 4U
 struct ucn_i_native_route_control;
+struct ucn_i_native_reauth;
+struct ucn_i_native_capability;
 struct ucn_i_native_dynamic;
+struct ucn_i_native_match;
+struct ucn_i_routed_reauth;
 typedef ucn_result_t (*ucn_i_native_c0_reserve_fn)(void *,
     ucn_i_security_owner_t *, ucn_i_security_handle_t, uint64_t *);
 /* Default: sealed Static identity assembly. Optional dynamic Coordinator may
@@ -72,9 +76,15 @@ typedef struct ucn_i_native_routed {
     struct ucn_i_native_route_control *control;
     ucn_native_source_t local;
     struct ucn_i_native_dynamic *dynamic;
+    struct ucn_i_native_match *match;
+    struct ucn_i_routed_reauth *reauth;
+    struct ucn_i_native_reauth *silent_reauth[UCN_I_NATIVE_NEIGHBORS];
+    struct ucn_i_native_capability *silent_capability[UCN_I_NATIVE_NEIGHBORS];
+    uint64_t silent_admitted_until[UCN_I_NATIVE_NEIGHBORS];
+    ucn_i_security_binding_t reauth_pair[2]; /* Ordered initiator, responder. */
     uint64_t now, expires_at, relay_lifetime, tx_deadline;
     uint32_t instance;
-    uint16_t endpoint_count, neighbor_count, forward_count;
+    uint16_t endpoint_count, neighbor_count, forward_count, silent_stop_cursor;
     uint8_t width, hop_limit, lifecycle;
     ucn_i_native_endpoint_t endpoints[UCN_I_NATIVE_ENDPOINTS];
     ucn_i_native_neighbor_t neighbors[UCN_I_NATIVE_NEIGHBORS];
@@ -106,14 +116,23 @@ typedef struct ucn_i_native_routed {
     uint8_t tx_live, tx_prepared, rx_live, rx_ready, tx_pending, tx_traffic_class;
     uint32_t rx_source;
     uint16_t rx_service;
+    uint16_t reauth_service, tx_opcode, rx_opcode;
+    uint8_t reauth_tx, reauth_tx_result;
     uint8_t rx_endpoint_pending;
     uint32_t endpoint_generation[UCN_I_NATIVE_ENDPOINTS];
     uint8_t endpoint_fenced[UCN_I_NATIVE_ENDPOINTS];
     uint8_t neighbor_fenced[UCN_I_NATIVE_NEIGHBORS];
+    uint8_t match_required;
 } ucn_i_native_routed_t;
 
 ucn_result_t ucn_i_native_routed_init(ucn_i_native_routed_t *,
     const ucn_i_native_routed_config_t *);
+ucn_result_t ucn_i_native_routed_silent_attach(ucn_i_native_routed_t *,uint16_t,struct ucn_i_native_reauth *,uint64_t);
+ucn_result_t ucn_i_native_routed_silent_fence(ucn_i_native_routed_t *,uint16_t,uint64_t);
+ucn_result_t ucn_i_native_routed_silent_stage(ucn_i_native_routed_t *,uint16_t,struct ucn_i_native_capability *,uint64_t);
+ucn_result_t ucn_i_native_routed_silent_publish(ucn_i_native_routed_t *,uint16_t,uint64_t);
+ucn_result_t ucn_i_native_routed_silent_current(ucn_i_native_routed_t *,uint16_t,struct ucn_i_native_capability *,uint64_t);
+ucn_result_t ucn_i_native_routed_silent_detach(ucn_i_native_routed_t *,uint16_t,uint64_t);
 /* EN: Serialized Coordinator management; Native retirement storage is required.
  * ZH: 串行协调器管理操作，必须显式启用Native退休存储；不清除物理Holder。 */
 ucn_result_t ucn_i_native_routed_fence_session(ucn_i_native_routed_t *,

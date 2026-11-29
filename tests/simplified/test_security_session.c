@@ -602,6 +602,10 @@ static int pending_policy_rejects_invalid_without_writes(session_fixture_t *f,
     return 0;
 }
 
+/* Host fixtures keep their short synthetic clock. A physical bench may
+ * configure the proof's deadline before activation to use real uptime. */
+static uint64_t fixture_durability_until;
+
 static int fixture_activate_profile_policy(session_fixture_t *fixture,
                             const ucn_i_security_candidate_t *candidate,
                             uint8_t direction,
@@ -623,6 +627,9 @@ static int fixture_activate_profile_policy(session_fixture_t *fixture,
     uint8_t published_digest[16];
     uint8_t session_proof = 0xC3U;
 
+    if (fixture_durability_until != 0U) {
+        durability.absolute_deadline_us = fixture_durability_until;
+    }
     memset(fixture, 0, sizeof(*fixture));
     fixture->candidate = *candidate;
     fixture->provider.expect_proof = session_proof;
@@ -2849,6 +2856,39 @@ static int test_signed_reauth_uses_both_histories_without_faking_local_prior(voi
     return 0;
 }
 
+static int test_peer_restart_wake_codec(void)
+{
+    uint8_t raw[80]={1U,0U,0U,0U,0U,0U,0U,1U,0U,0U,0U,7U,0U,0U,0U,2U,
+        0x11U,0x11U,0x11U,0x11U,0x11U,0x11U,0x11U,0x11U,0x11U,0x11U,0x11U,0x11U,0x11U,0x11U,0x11U,0x11U,
+        0U,0U,0U,8U,0U,0U,0U,3U,0x22U,0x22U,0x22U,0x22U,0x22U,0x22U,0x22U,0x22U,
+        0x22U,0x22U,0x22U,0x22U,0x22U,0x22U,0x22U,0x22U,0U,2U,0U,0U,0U,0U,0U,4U,
+        1U,2U,3U,4U,5U,6U,7U,8U};
+    static const uint8_t tail[35]={1U,4U,1U,2U,0U,97U,0U,80U,80U,0U,1U,2U,3U,4U,5U,6U,7U,8U,
+        16U,1U,2U,3U,4U,5U,6U,7U,8U,9U,10U,11U,12U,13U,14U,15U,16U};
+    static const size_t bad[]={1U,58U,72U,79U};
+    ucn_i_peer_restart_wake_t value,before;
+    ucn_i_peer_reauth_fragment_t fragment;
+    uint8_t copy[80], packet[sizeof(tail)]; size_t written=77U;
+    raw[56U]=1U; /* valid 0x0102: independently verify 2-byte big endian */
+    CHECK(ucn_i_peer_restart_wake_decode(raw,sizeof(raw),&value)==UCN_OK);
+    CHECK(ucn_i_peer_restart_wake_encode(&value,copy,sizeof(copy))==UCN_OK && !memcmp(raw,copy,sizeof(raw)));
+    before=value;
+    for(size_t i=0;i<sizeof(bad)/sizeof(bad[0]);i++) {
+        raw[bad[i]]=1U;
+        CHECK(ucn_i_peer_restart_wake_decode(raw,sizeof(raw),&value)==UCN_ERR_MALFORMED);
+        CHECK(!memcmp(&value,&before,sizeof(value))); raw[bad[i]]=0U;
+    }
+    CHECK(ucn_i_peer_restart_wake_decode(raw,sizeof(raw)-1U,&value)==UCN_ERR_MALFORMED);
+    CHECK(ucn_i_peer_reauth_fragment_decode(tail,sizeof(tail),&fragment)==UCN_OK);
+    CHECK(fragment.stage==4U && fragment.index==1U && fragment.total_bytes==97U && fragment.transaction==UINT64_C(0x0102030405060708));
+    CHECK(ucn_i_peer_reauth_fragment_encode(&fragment,packet,sizeof(packet),&written)==UCN_OK && written==sizeof(tail));
+    CHECK(!memcmp(packet,tail,sizeof(tail)));
+    packet[3U]=3U; CHECK(ucn_i_peer_reauth_fragment_decode(packet,sizeof(packet),&fragment)==UCN_ERR_MALFORMED);
+    packet[3U]=2U; packet[1U]=0U;
+    CHECK(ucn_i_peer_reauth_fragment_decode(packet,sizeof(packet),&fragment)==UCN_ERR_MALFORMED);
+    return 0;
+}
+
 int main(void)
 {
     CHECK(test_signed_reauth_uses_both_histories_without_faking_local_prior() == 0);
@@ -2856,6 +2896,7 @@ int main(void)
     CHECK(test_explicit_pending_session_policy_replaces_defaults() == 0);
     CHECK(test_fenced_successor_requires_exact_prior() == 0);
     CHECK(test_peer_reauth_codec() == 0);
+    CHECK(test_peer_restart_wake_codec() == 0);
     CHECK(test_record_codec() == 0);
     CHECK(test_session_prepare_and_lifecycle() == 0);
     CHECK(test_preflight_fail_closed() == 0);

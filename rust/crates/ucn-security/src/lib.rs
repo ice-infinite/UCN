@@ -9,10 +9,14 @@
 
 mod c1_hop;
 mod crypto;
+mod origin_cold;
+mod origin_reauth;
 mod packet;
 mod reauth;
 mod replay;
 mod session;
+pub use origin_cold::*;
+pub use origin_reauth::*;
 pub use reauth::*;
 
 pub use c1_hop::C1HopOpened;

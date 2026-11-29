@@ -301,6 +301,7 @@ fn initial_session(
     p: &mut MediaOwner<'_>,
     f: &mut Media,
     c: HandshakeCandidate,
+    retain: bool,
 ) -> SessionHandle {
     let mut crypto = ReauthCrypto {
         expected: c,
@@ -336,8 +337,10 @@ fn initial_session(
     )
     .unwrap();
     p.proof_retire(ph).unwrap();
-    s.fence(h).unwrap();
-    s.retire_fenced(h).unwrap();
+    if !retain {
+        s.fence(h).unwrap();
+        s.retire_fenced(h).unwrap();
+    }
     h
 }
 #[derive(Clone, Copy, PartialEq)]
@@ -369,6 +372,7 @@ enum Fault {
     CapabilityExpiry,
     CapabilityReopen,
     CapabilityRecover,
+    SilentResponder,
 }
 fn fixed_record(ci: HandshakeCandidate) -> PeerReauthRecord {
     PeerReauthRecord {
@@ -524,6 +528,9 @@ fn data_roundtrip(
 }
 fn final_record(ci: HandshakeCandidate, fault: Fault) -> PeerReauthRecord {
     let mut r = fixed_record(ci);
+    if fault == Fault::SilentResponder {
+        r.initiator_link.1 = 3;
+    }
     if fault == Fault::CapabilityExpiry {
         r.lifetime_us = 4000;
     }
@@ -883,9 +890,14 @@ fn exercise(fault: Fault) {
             }
             let mut ss = security_acl(&gate, &sd, &sacl);
             let mut rs = security_acl(&gate, &rd, &racl);
-            if fault != Fault::NoPredecessor {
-                initial_session(&mut ss, sp, sf, ci);
-                initial_session(&mut rs, rp, rf, cr);
+            let old = (fault != Fault::NoPredecessor).then(|| {
+                let handle = initial_session(&mut ss, sp, sf, ci, fault == Fault::SilentResponder);
+                initial_session(&mut rs, rp, rf, cr, false);
+                handle
+            });
+            if fault == Fault::SilentResponder {
+                rs = security_acl(&gate, &rd, &racl); // reboot: no volatile Session or counters survive
+                assert!(rs.peer_is_fenced(cr.local, cr.peer));
             }
             let si = Ingress::<128>::new(101).unwrap();
             let mut sb = sbase(sp);
@@ -935,7 +947,17 @@ fn exercise(fault: Fault) {
             let ri = Ingress::<128>::new(102).unwrap();
             let mut sa = Adapter::<128>::new(101, &si).unwrap();
             let mut ra = Adapter::<128>::new(102, &ri).unwrap();
-            let sl = sa.open_link(0, 4, 127).unwrap();
+            let sl = sa
+                .open_link(
+                    0,
+                    if fault == Fault::SilentResponder {
+                        3
+                    } else {
+                        4
+                    },
+                    127,
+                )
+                .unwrap();
             let rl = ra.open_link(1, 10, 128).unwrap();
             let policy = |init| PeerReauthPolicy {
                 initiator: init,
@@ -960,21 +982,36 @@ fn exercise(fault: Fault) {
             } else {
                 None
             };
-            let start = PeerReauthRuntime::new(
-                sc,
-                policy(true),
-                &sa,
-                &sid,
-                sh[0],
-                if fault == Fault::WrongBinding {
-                    sh[0]
-                } else {
-                    sh[1]
-                },
-                &ss,
-                sb,
-                100,
-            );
+            let start = if fault == Fault::SilentResponder {
+                PeerReauthRuntime::new_live(
+                    sc,
+                    policy(true),
+                    &sa,
+                    &sid,
+                    sh[0],
+                    sh[1],
+                    &ss,
+                    old.unwrap(),
+                    sb,
+                    100,
+                )
+            } else {
+                PeerReauthRuntime::new(
+                    sc,
+                    policy(true),
+                    &sa,
+                    &sid,
+                    sh[0],
+                    if fault == Fault::WrongBinding {
+                        sh[0]
+                    } else {
+                        sh[1]
+                    },
+                    &ss,
+                    sb,
+                    100,
+                )
+            };
             if fault == Fault::NoPredecessor
                 || fault == Fault::WrongBinding
                 || fault == Fault::BusyTx
@@ -986,9 +1023,22 @@ fn exercise(fault: Fault) {
                 return;
             }
             let mut s = start.unwrap();
-            let mut r =
+            let mut r = (if fault == Fault::SilentResponder {
+                PeerReauthRuntime::new_cold(
+                    rc,
+                    policy(false),
+                    &ra,
+                    &rid,
+                    rh[1],
+                    rh[0],
+                    &rs,
+                    rb,
+                    100,
+                )
+            } else {
                 PeerReauthRuntime::new(rc, policy(false), &ra, &rid, rh[1], rh[0], &rs, rb, 100)
-                    .unwrap();
+            })
+            .unwrap();
             sa.try_set_rx_enabled(true).unwrap();
             ra.try_set_rx_enabled(true).unwrap();
             #[cfg(feature = "capability-control")]
@@ -1009,7 +1059,13 @@ fn exercise(fault: Fault) {
                 assert_eq!(signer.calls, 0);
                 gate.leave(lease).unwrap();
             }
-            s.start(&sa, &mut signer, 100).unwrap();
+            if fault == Fault::SilentResponder {
+                assert_eq!(s.start(&sa, &mut signer, 100), Err(Error::State));
+                r.start_restart_wake(&ra, &mut signer, 0x5533, 100).unwrap();
+                assert!(!s.authenticated_fence_ready(old.unwrap()));
+            } else {
+                s.start(&sa, &mut signer, 100).unwrap();
+            }
             let mut dropped = false;
             let mut corrected = false;
             for now in 101..1099 {
@@ -1070,10 +1126,46 @@ fn exercise(fault: Fault) {
                     {
                         dropped = true;
                     } else {
-                        publish(&si, sl, packet, now, 90);
+                        let mut bytes = packet.clone();
+                        if fault == Fault::SilentResponder
+                            && !corrected
+                            && op == 0x1b
+                            && bytes[31] == 1
+                        {
+                            let last = bytes.len() - 1;
+                            bytes[last] ^= 1;
+                        }
+                        publish(&si, sl, &bytes, now, 90);
                         let result = s.receive(&mut sa, &mut signer, now);
+                        if fault == Fault::SilentResponder && op == 0x1b {
+                            assert!(!s.authenticated_fence_ready(old.unwrap()));
+                            assert!(
+                                ss.check_live_peer_reauth_candidate(old.unwrap(), &sb, now)
+                                    .is_ok()
+                            );
+                            assert_eq!(sp.domain_get(SESSION).unwrap().record_generation, 1);
+                            if result == Err(Error::Security) {
+                                assert_eq!(s.phase(), PeerReauthPhase::Idle);
+                                let verified = signer.calls;
+                                for replay in &dr.frames[dr.frames.len() - 2..] {
+                                    publish(&si, sl, replay, now, 90);
+                                    assert_eq!(
+                                        s.receive(&mut sa, &mut signer, now),
+                                        Err(Error::Replay)
+                                    );
+                                }
+                                assert_eq!(
+                                    signer.calls, verified,
+                                    "cooldown does not spend crypto callbacks"
+                                );
+                                corrected = true;
+                                continue;
+                            }
+                        }
                         assert!(
-                            result.is_ok() || result == Err(Error::State),
+                            result.is_ok()
+                                || result == Err(Error::State)
+                                || (op == 0x1b && result == Err(Error::Replay)),
                             "initiator {result:?}"
                         );
                     }
@@ -1177,6 +1269,10 @@ fn exercise(fault: Fault) {
                     }
                     return;
                 }
+                if fault == Fault::SilentResponder && s.authenticated_fence_ready(old.unwrap()) {
+                    assert_eq!(sp.domain_get(SESSION).unwrap().record_generation, 1);
+                    ss.fence(old.unwrap()).unwrap();
+                }
                 if persist_root(&mut s, &mut sa, &mut ss, sp, sf, true, fault, now)
                     || persist_root(&mut r, &mut ra, &mut rs, rp, rf, false, fault, now)
                 {
@@ -1210,7 +1306,14 @@ fn exercise(fault: Fault) {
                     let sj = s.session(&sa, &ss, now).unwrap();
                     let rj = r.session(&ra, &rs, now).unwrap();
                     data_roundtrip(&mut ss, &mut rs, sj, rj);
-                    assert_eq!(signer.signed, 4); // Retries never resign a transaction.
+                    assert_eq!(
+                        signer.signed,
+                        if fault == Fault::SilentResponder {
+                            5
+                        } else {
+                            4
+                        }
+                    ); // Retries never resign a transaction.
                     for frames in [&ds.frames, &dr.frames] {
                         let mut exact = std::collections::BTreeMap::new();
                         for packet in frames {
@@ -1275,6 +1378,210 @@ fn exercise(fault: Fault) {
             panic!("reauth did not converge");
         });
     });
+}
+#[test]
+fn peer_reauth_passive_live_listen_captures_freshness_after_late_wake_or_hello() {
+    struct Fresh(Signer, usize);
+    impl PeerReauthProvider for Fresh {
+        fn sign_reauth(&mut self, p: [u8; 16], m: &[u8], o: &mut [u8]) -> Result<usize> {
+            self.0.sign_reauth(p, m, o)
+        }
+        fn verify_reauth(&mut self, p: [u8; 16], m: &[u8], proof: &[u8]) -> Result<()> {
+            self.0.verify_reauth(p, m, proof)
+        }
+        fn fresh_reauth_nonce(&mut self) -> Result<u64> {
+            self.1 += 1;
+            Ok(0x7711)
+        }
+    }
+    for live_initiator in [true, false] {
+        media(|sp, sf| {
+            media(|rp, rf| {
+                let gate = CallbackGate::new(30).unwrap();
+                let domains = [BIND, BIND_REMOTE];
+                let mut sid = identity_two(&gate, &domains);
+                let mut rid = identity_two(&gate, &domains);
+                let sh = publish_parents(&mut sid, sp, sf);
+                let rh = publish_parents(&mut rid, rp, rf);
+                let bind = |i: &IdentityOwner<'_, 2>, h| {
+                    let b = i.binding_get(h, 20).unwrap().certificate().binding;
+                    Binding {
+                        address: b.address,
+                        generation: b.generation,
+                        principal: b.principal.bytes(),
+                    }
+                };
+                let ci = initial(bind(&sid, sh[0]), bind(&sid, sh[1]), true);
+                let cr = initial(bind(&rid, rh[1]), bind(&rid, rh[0]), false);
+                let sd = [SessionDomainRule {
+                    domain: SESSION,
+                    peer_principal: ci.peer.principal,
+                }];
+                let rd = [SessionDomainRule {
+                    domain: SESSION,
+                    peer_principal: cr.peer.principal,
+                }];
+                let mut ss = security_acl(&gate, &sd, &[]);
+                let mut rs = security_acl(&gate, &rd, &[]);
+                let old_s = initial_session(&mut ss, sp, sf, ci, live_initiator);
+                let old_r = initial_session(&mut rs, rp, rf, cr, !live_initiator);
+                let sb = sbase(sp);
+                let rb = sbase(rp);
+                let si = Ingress::<128>::new(101).unwrap();
+                let ri = Ingress::<128>::new(102).unwrap();
+                let mut sa = Adapter::<128>::new(101, &si).unwrap();
+                let mut ra = Adapter::<128>::new(102, &ri).unwrap();
+                let sl = sa
+                    .open_link(0, if live_initiator { 3 } else { 4 }, 127)
+                    .unwrap();
+                let rl = ra
+                    .open_link(1, if live_initiator { 10 } else { 9 }, 127)
+                    .unwrap();
+                let p = |init, passive| PeerReauthPolicy {
+                    initiator: init,
+                    nonce: if passive { 0 } else { 0x6666 },
+                    transaction: if init && !passive { 636 } else { 0 },
+                    peer_discriminator: if init { 90 } else { 31 },
+                    proof_bytes: 32,
+                    generation: 1,
+                    session_lifetime_us: 1000,
+                };
+                let [mut s, mut r] = if live_initiator {
+                    [
+                        PeerReauthRuntime::new_live_passive(
+                            config(&gate, sl, 201),
+                            p(true, true),
+                            &sa,
+                            &sid,
+                            sh[0],
+                            sh[1],
+                            &ss,
+                            old_s,
+                            sb,
+                            1400,
+                            100,
+                        )
+                        .unwrap(),
+                        PeerReauthRuntime::new_cold(
+                            config(&gate, rl, 202),
+                            p(false, false),
+                            &ra,
+                            &rid,
+                            rh[1],
+                            rh[0],
+                            &rs,
+                            rb,
+                            1101,
+                        )
+                        .unwrap(),
+                    ]
+                } else {
+                    [
+                        PeerReauthRuntime::new_cold(
+                            config(&gate, sl, 201),
+                            p(true, false),
+                            &sa,
+                            &sid,
+                            sh[0],
+                            sh[1],
+                            &ss,
+                            sb,
+                            1101,
+                        )
+                        .unwrap(),
+                        PeerReauthRuntime::new_live_passive(
+                            config(&gate, rl, 202),
+                            p(false, true),
+                            &ra,
+                            &rid,
+                            rh[1],
+                            rh[0],
+                            &rs,
+                            old_r,
+                            rb,
+                            1400,
+                            100,
+                        )
+                        .unwrap(),
+                    ]
+                };
+                sa.try_set_rx_enabled(true).unwrap();
+                ra.try_set_rx_enabled(true).unwrap();
+                let mut signer = Fresh(
+                    Signer {
+                        fail: false,
+                        calls: 0,
+                        signed: 0,
+                    },
+                    0,
+                );
+                let mut driver = Driver::new(DriverSubmit::Complete(TerminalOutcome::Success));
+                if live_initiator {
+                    r.start_restart_wake(&ra, &mut signer, 0x8888, 1101)
+                        .unwrap();
+                } else {
+                    s.start(&sa, &mut signer, 1101).unwrap();
+                }
+                let mut progressed = false;
+                for now in 1102..1130 {
+                    let result = if live_initiator {
+                        if !r.drive(&mut ra, &mut signer, &mut driver, now).unwrap() {
+                            r.retire(&mut ra, &mut driver, now).unwrap();
+                            continue;
+                        }
+                        publish(&si, sl, driver.frames.last().unwrap(), now, 90);
+                        let result = s.receive(&mut sa, &mut signer, now);
+                        r.retire(&mut ra, &mut driver, now).unwrap();
+                        result
+                    } else {
+                        if !s.drive(&mut sa, &mut signer, &mut driver, now).unwrap() {
+                            s.retire(&mut sa, &mut driver, now).unwrap();
+                            continue;
+                        }
+                        publish(&ri, rl, driver.frames.last().unwrap(), now, 31);
+                        let result = r.receive(&mut ra, &mut signer, now);
+                        s.retire(&mut sa, &mut driver, now).unwrap();
+                        result
+                    };
+                    if result == Ok(false) {
+                        assert_eq!(signer.1, 0);
+                        continue;
+                    }
+                    assert_eq!(result, Ok(true));
+                    progressed = true;
+                    assert_eq!(signer.1, 1);
+                    break;
+                }
+                assert!(progressed);
+                if live_initiator {
+                    assert_eq!(
+                        (s.record().initiator_nonce, s.record().transaction),
+                        (0x7711, 0x7711)
+                    );
+                    assert!(!s.authenticated_fence_ready(old_s));
+                    assert!(
+                        ss.check_live_peer_reauth_candidate(old_s, &sb, 1120)
+                            .is_ok()
+                    );
+                    assert_eq!(s.receive(&mut sa, &mut signer, 1400), Err(Error::Timeout));
+                } else {
+                    assert_eq!(r.record().responder_nonce, 0x7711);
+                    assert!(!r.authenticated_fence_ready(old_r));
+                    assert!(
+                        rs.check_live_peer_reauth_candidate(old_r, &rb, 1120)
+                            .is_ok()
+                    );
+                    assert_eq!(r.receive(&mut ra, &mut signer, 1400), Err(Error::Timeout));
+                }
+                assert_eq!(sp.domain_get(SESSION).unwrap().record_generation, 1);
+                assert_eq!(rp.domain_get(SESSION).unwrap().record_generation, 1);
+            });
+        });
+    }
+}
+#[test]
+fn peer_reauth_silent_responder_wake_needs_fresh_challenge_before_fence() {
+    exercise(Fault::SilentResponder);
 }
 #[test]
 fn peer_reauth_actual_identity_persistence_and_new_link() {

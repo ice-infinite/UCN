@@ -5,6 +5,11 @@ use ucn_identity::{BindingHandle, IdentityOwner};
 use ucn_security::{CurrentFacts, Fingerprint, SecurityOwner, SessionHandle};
 use ucn_types::{Error, Result};
 
+#[cfg(feature = "native-routed")]
+mod origin;
+#[cfg(feature = "native-routed")]
+pub(crate) use origin::NativeOriginLineage;
+
 impl<
     const P: usize,
     const C: usize,

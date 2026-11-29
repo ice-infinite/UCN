@@ -16,6 +16,9 @@ use ucn_security::{AccessDirection, CryptoProvider, SecurityOwner, SecurityPacke
 use ucn_types::{BindingGeneration, Error, NodeAddress, OriginSecurity, Result, ServiceId};
 mod handoff;
 pub use handoff::*;
+mod type_match;
+pub(crate) use type_match::MatchContext;
+pub use type_match::{TypeDescriptor, TypeMatchConfig, TypeMatchStorage};
 
 /// Immutable product label attached to one actual Origin Endpoint registration.
 #[derive(Clone, Copy)]
@@ -93,12 +96,17 @@ pub struct NativeRoutedBackend<
     local: Source,
     now: u64,
     lifecycle: Lifecycle,
+    match_cursor: usize,
     #[cfg(feature = "peer-reauth")]
     reauth_lane: Option<crate::RoutePeerHandle>,
     #[cfg(feature = "peer-reauth")]
     reauth_link: Option<(crate::RoutePeerHandle, ucn_adapter::LinkHandle)>,
     #[cfg(feature = "peer-reauth")]
     reauth_expiring: Option<ucn_security::SessionHandle>,
+    #[cfg(feature = "peer-reauth")]
+    origin_reauth_lease: Option<u32>,
+    #[cfg(feature = "peer-reauth")]
+    next_origin_reauth_lease: u32,
     #[cfg(feature = "peer-reauth")]
     native_retry: Option<&'a mut NativeRetryStorage<'g, B>>,
     #[cfg(feature = "peer-reauth")]
@@ -188,12 +196,17 @@ impl<
             },
             now,
             lifecycle: Lifecycle::Initialized,
+            match_cursor: 0,
             #[cfg(feature = "peer-reauth")]
             reauth_lane: None,
             #[cfg(feature = "peer-reauth")]
             reauth_link: None,
             #[cfg(feature = "peer-reauth")]
             reauth_expiring: None,
+            #[cfg(feature = "peer-reauth")]
+            origin_reauth_lease: None,
+            #[cfg(feature = "peer-reauth")]
+            next_origin_reauth_lease: 1,
             #[cfg(feature = "peer-reauth")]
             native_retry: None,
             #[cfg(feature = "peer-reauth")]
@@ -352,6 +365,12 @@ impl<
         W,
     >
 {
+    fn publication_gate(&self) -> Option<&'static dyn ucn_native::PublicationGate> {
+        self.node
+            .matches
+            .first()
+            .map(|row| row as &dyn ucn_native::PublicationGate)
+    }
     fn local(&self) -> Destination {
         Destination {
             address: self.local.address,
@@ -396,6 +415,36 @@ impl<
         if self.lifecycle != Lifecycle::Initialized {
             return Err(Error::State);
         }
+        for row in self.node.matches {
+            let ctx = row.context.get().ok_or(Error::Config)?;
+            if channels.iter().any(|c| c.service == ctx.private) {
+                return Err(Error::Config);
+            }
+            let c = channels
+                .iter()
+                .find(|c| c.service == ctx.service)
+                .ok_or(Error::Config)?;
+            let d = row.config.descriptor;
+            if c.schema_id != d.schema_id
+                || c.schema_revision != d.revision
+                || c.payload_bytes != d.payload_bytes
+                || (c
+                    .sources
+                    .iter()
+                    .flatten()
+                    .any(|s| s.address == self.local.address)
+                    && c.targets.iter().all(Option::is_none))
+                || (row.config.transmit && !c.targets.contains(&Some(ctx.peer)))
+                || (row.config.receive
+                    && !c
+                        .sources
+                        .iter()
+                        .flatten()
+                        .any(|s| s.address == ctx.peer.address && s.binding == ctx.peer.binding))
+            {
+                return Err(Error::Config);
+            }
+        }
         for c in channels {
             if c.sources
                 .iter()
@@ -437,11 +486,12 @@ impl<
         self.io.adapter.try_set_rx_enabled(true)?;
         self.now = now;
         self.lifecycle = Lifecycle::Running;
+        self.refresh_matches(now);
         Ok(())
     }
     fn check_stop(&self) -> Result<()> {
         #[cfg(feature = "peer-reauth")]
-        if self.reauth_lane.is_some() {
+        if self.reauth_lane.is_some() || self.origin_reauth_lease.is_some() {
             return Err(Error::State);
         }
         Ok(())
@@ -450,6 +500,9 @@ impl<
         self.check_stop()?;
         self.node.stop(self.io.adapter)?;
         self.lifecycle = Lifecycle::Stopping;
+        for row in self.node.matches {
+            row.fence();
+        }
         Ok(())
     }
     fn send(
@@ -468,6 +521,14 @@ impl<
             target.service_id,
             now,
         )?;
+        self.gate_business(e.endpoint, true, now, payload.len())?;
+        if self.node.matches.iter().any(|r| {
+            r.context
+                .get()
+                .is_some_and(|c| c.private == target.service_id)
+        }) {
+            return Err(Error::Access);
+        }
         let cap = now
             .checked_add(self.node.maximum_local_lifetime_us())
             .ok_or(Error::Exhausted)?;
@@ -490,6 +551,8 @@ impl<
         if budget == 0 || now < self.now || self.lifecycle == Lifecycle::Quiescent {
             return Err(Error::State);
         }
+        self.refresh_matches(now);
+        self.drive_match(now);
         #[cfg(feature = "peer-reauth")]
         let mut retry_error = None;
         #[cfg(feature = "peer-reauth")]
@@ -584,6 +647,16 @@ impl<
             if source != self.local {
                 return Err(Error::Access);
             }
+            for dst in c.targets.iter().flatten() {
+                if self.node.matches.iter().any(|r| {
+                    r.context
+                        .get()
+                        .is_some_and(|ctx| ctx.service == c.service && ctx.peer == *dst)
+                }) {
+                    let (e, _) = self.find(dst.address, dst.binding, c.service, now)?;
+                    self.gate_business(e.endpoint, true, now, usize::from(c.payload_bytes))?;
+                }
+            }
             return if self.local_eligible(c, now) {
                 Ok([0; 16])
             } else {
@@ -591,6 +664,7 @@ impl<
             };
         }
         let (e, v) = self.find(source.address, source.binding, c.service, now)?;
+        self.gate_business(e.endpoint, false, now, usize::from(c.payload_bytes))?;
         if e.principal_digest != source.principal_digest
             || Self::scope(e.endpoint)? != scope
             || !Self::eligible(v, c)

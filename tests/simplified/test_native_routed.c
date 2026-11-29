@@ -34,7 +34,7 @@ static ucn_native_t *native[3];
 static ucn_native_lifecycle_storage_t hot_storage[3];
 #endif
 static ucn_i_native_endpoint_t eps[3][2];
-static ucn_i_native_neighbor_t neighbors[3][2];
+static ucn_i_native_neighbor_t neighbors[3][3];
 static ucn_i_route_domain_t flow;
 static unsigned captured_count[3], blocked, callbacks[3];
 static bool uncertain;
@@ -108,18 +108,18 @@ static void neighbor(unsigned node, unsigned slot, session_fixture_t *f)
     e->link_slot = (uint16_t)slot; e->sender_discriminator = f->facts.peer.address; e->capability_bits = 3U;
     memcpy(e->fingerprint, f->candidate.hop_fingerprint, 16U);
 }
-static void setup_node(unsigned i, const ucn_i_security_binding_t *local)
+static void setup_node_links_generation(unsigned i,const ucn_i_security_binding_t *local,unsigned count,uint32_t generation)
 {
-    ucn_ports_t p = {0}; ucn_link_port_t links[2] = {0}; unsigned j;
+    ucn_ports_t p = {0}; ucn_link_port_t links[3] = {0}; unsigned j;
     ucn_i_route_config_t rc = {0}; ucn_i_lock_ops_t rl = lock_ops(&rlocks[i]);
     p.struct_size = sizeof(p); p.api_version = UCN_API_VERSION;
-    p.link_count = i == 1U ? 2U : 1U; p.links = links;
+    p.link_count = (uint16_t)count; p.links = links;
     p.state_lock.struct_size = sizeof(p.state_lock); p.state_lock.api_version = UCN_API_VERSION;
     p.state_lock.enter = lock_enter; p.state_lock.leave = lock_leave; p.state_lock.context = &alocks[i];
     p.driver_callback_gate = p.state_lock; p.driver_callback_gate.context = &dlocks[i];
     for (j = 0U; j < p.link_count; ++j) {
         links[j].struct_size = sizeof(links[j]); links[j].api_version = UCN_API_VERSION;
-        links[j].link_instance = 1U; links[j].frame_mtu = UCN_ADAPTER_FRAME_BYTES;
+        links[j].link_instance = generation; links[j].frame_mtu = UCN_ADAPTER_FRAME_BYTES;
         links[j].tx.struct_size = sizeof(links[j].tx); links[j].tx.api_version = UCN_API_VERSION;
         links[j].tx.submit = routed_submit; links[j].tx.cancel = routed_cancel;
         links[j].context = (void *)(uintptr_t)i;
@@ -132,6 +132,10 @@ static void setup_node(unsigned i, const ucn_i_security_binding_t *local)
     rc.first_transaction_id = 1U; rc.discovery_max_attempts = 3U; rc.maximum_hops = 4U;
     assert(ucn_i_route_owner_init(&routes[i], &rc, &rl) == UCN_OK);
 }
+static void setup_node_links(unsigned i,const ucn_i_security_binding_t *local,unsigned count)
+{ setup_node_links_generation(i,local,count,1U); }
+static void setup_node(unsigned i, const ucn_i_security_binding_t *local)
+{ setup_node_links(i,local,i==1U?2U:1U); }
 static void install_mtu(unsigned i, const ucn_i_security_binding_t *dest, unsigned neighbor_slot, uint16_t mtu)
 {
     ucn_i_route_static_entry_t entry = {0};

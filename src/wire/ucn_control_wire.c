@@ -7,7 +7,7 @@
 static const uint16_t opcode_registry[] = {
     0x0001U, 0x0002U, 0x0003U, 0x0004U, 0x0005U, 0x0006U, 0x0007U,
     0x0008U, 0x0009U, 0x000AU, 0x0010U, 0x0011U, 0x0012U, 0x0013U,
-    0x0014U, 0x0015U, 0x0016U, 0x0101U, 0x0102U, 0x0103U, 0x0104U,
+    0x0014U, 0x0015U, 0x0016U, 0x001BU, 0x0101U, 0x0102U, 0x0103U, 0x0104U,
     0x0105U, 0x0106U, 0x0107U, 0x0108U, 0x0201U, 0x0202U, 0x0203U, 0x0204U, 0x0205U, 0x0206U,
     0x0301U, 0x0302U, 0x0303U, 0x0304U, 0x0305U, 0x0310U, 0x0311U,
     0x0312U, 0x0313U, 0x0314U, 0x0315U, 0x0316U, 0x0317U, 0x0401U,
@@ -23,8 +23,8 @@ static const uint16_t opcode_registry[] = {
 };
 
 UCN_STATIC_ASSERT(sizeof(opcode_registry) / sizeof(opcode_registry[0]) ==
-                      100U,
-                  protocol_opcode_registry_must_have_100_entries);
+                      101U,
+                  protocol_opcode_registry_must_have_101_entries);
 
 static void write_be(uint8_t *output, uint64_t value, uint8_t bytes);
 static uint64_t read_be(const uint8_t *input, uint8_t bytes);
@@ -177,6 +177,7 @@ ucn_result_t ucn_i_protocol_opcode_support(
         case UCN_I_OPCODE_DEVICE_COMMIT:
         case UCN_I_OPCODE_FINAL_COMMIT:
         case UCN_I_OPCODE_CAPABILITY_FRAGMENT:
+        case UCN_I_OPCODE_PEER_RESTART_WAKE:
             /* Structural codecs only; no generic relay or production JOIN handler.
              * 仅结构Codec；不开放通用转发或宣称生产JOIN分派已接通。 */
             break;
@@ -367,6 +368,14 @@ static bool frame_shape_valid(const ucn_i_c0_frame_t *frame, uint8_t width,
     unbound = frame->source_binding_generation == 0U &&
               frame->destination_binding_generation == 0U;
     limit = address_reserved_max(width);
+    if (frame->opcode == UCN_I_OPCODE_PEER_RESTART_WAKE &&
+        (unbound || frame->source_address == frame->destination_address ||
+         frame->origin_security != UCN_I_ORIGIN_O0 || hop_profile != UCN_I_CONTROL_H0 ||
+         frame->hop_limit != 1U || frame->traffic_class != UCN_TRAFFIC_Q2 ||
+         frame->interaction_role != UCN_INTERACTION_REQUEST ||
+         frame->delivery_guarantee != UCN_DELIVERY_BEST_EFFORT)) {
+        return false;
+    }
     if (unbound) {
         return frame->origin_security == UCN_I_ORIGIN_O0 &&
                hop_profile == UCN_I_CONTROL_H0 && frame->hop_limit == 1U &&

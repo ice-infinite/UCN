@@ -1,4 +1,5 @@
 #include "internal/ucn_native_dynamic.h"
+#include "internal/ucn_native_match.h"
 #include "internal/ucn_native_route_control.h"
 #include "native/ucn_native_service.h"
 #include "internal/ucn_checked.h"
@@ -44,6 +45,7 @@ bool ucn_i_native_dynamic_output_safe(const ucn_i_native_dynamic_t *d, const voi
 {
     uint16_t i;
     if (!d || !out || !bytes || ucn_i_ranges_overlap(d, sizeof(*d), out, bytes) ||
+        (d->root->match && ucn_i_ranges_overlap(d->root->match,sizeof(*d->root->match),out,bytes)) ||
         ucn_i_ranges_overlap(d->facade_lifecycle.address,d->facade_lifecycle.bytes,out,bytes)) return false;
     for (i = 0U; i < d->root->neighbor_count; ++i) {
         const ucn_i_native_capability_t *c[2] = {d->current[i], d->pending[i]};
@@ -105,7 +107,8 @@ ucn_result_t ucn_i_native_dynamic_init(ucn_i_native_dynamic_t *d,
         ucn_i_ranges_overlap(d,sizeof(*d),b->adapter,sizeof(*b->adapter)) ||
         ucn_i_ranges_overlap(d,sizeof(*d),b->routes,sizeof(*b->routes)) ||
         ucn_i_ranges_overlap(d,sizeof(*d),b->gate,sizeof(*b->gate)) ||
-        ucn_i_ranges_overlap(d,sizeof(*d),peers,count*sizeof(*peers))) return UCN_ERR_ARGUMENT;
+        ucn_i_ranges_overlap(d,sizeof(*d),peers,count*sizeof(*peers)) ||
+        (b->match && ucn_i_ranges_overlap(d,sizeof(*d),b->match,sizeof(*b->match)))) return UCN_ERR_ARGUMENT;
     raw = (const uint8_t *)d;
     for (n=0U;n<sizeof(*d);++n) if (raw[n]) return UCN_ERR_STATE;
     if (b->dynamic || b->lifecycle != UCN_LIFECYCLE_INITIALIZED || now != b->now ||
@@ -115,6 +118,7 @@ ucn_result_t ucn_i_native_dynamic_init(ucn_i_native_dynamic_t *d,
     for (i=0U;i<count;++i) {
         const ucn_i_native_neighbor_t *p=&b->neighbors[i];
         if (!peers[i] || !borrowed_safe(peers[i],d,sizeof(*d)) ||
+            (b->match && !borrowed_safe(peers[i],b->match,sizeof(*b->match))) ||
             peers[i]->config.adapter != b->adapter || peers[i]->config.callback_gate != b->gate ||
             peers[i]->config.security != p->security || !same_handle(peers[i]->config.session,p->session) ||
             peers[i]->config.link_slot != p->link_slot || peers[i]->config.link_generation != p->facts.link_generation ||
@@ -149,7 +153,8 @@ ucn_result_t ucn_i_native_dynamic_endpoint(ucn_i_native_dynamic_t *d,uint16_t en
 {
     uint16_t i; const ucn_i_native_endpoint_t *e=&d->root->endpoints[endpoint];
     for (i=0U;i<d->root->neighbor_count;++i)
-        if (d->root->neighbors[i].security==e->security && same_handle(d->root->neighbors[i].session,e->session))
+        if (d->root->neighbors[i].security==e->security &&
+            !memcmp(&d->root->neighbors[i].session,&e->session,sizeof(e->session)))
             return ucn_i_native_dynamic_neighbor(d,i,0U,now);
     /* Independent multi-hop Origin Session remains owned by its own endpoint. */
     return UCN_OK;
@@ -245,6 +250,10 @@ ucn_result_t ucn_i_native_dynamic_attach_reauth(ucn_i_native_dynamic_t *d,uint16
 {
     bool drained=false,quiet=false,reopened; ucn_i_native_neighbor_t *n; ucn_result_t r;
     if(!actor_idle(d,now) || peer>=d->root->neighbor_count || !reauth || d->reauth[peer]) return UCN_ERR_STATE;
+    if(d->root->match && (ucn_i_ranges_overlap(d->root->match,sizeof(*d->root->match),reauth,sizeof(*reauth)) ||
+        ucn_i_ranges_overlap(d->root->match,sizeof(*d->root->match),reauth->configuration_source,sizeof(*reauth->configuration_source)) ||
+        ucn_i_ranges_overlap(d->root->match,sizeof(*d->root->match),reauth->session_acl,
+            reauth->session_acl_count*sizeof(*reauth->session_acl)))) return UCN_ERR_ARGUMENT;
     n=&d->root->neighbors[peer];
     if(reauth->config.parents!=d->current[peer]->config.join_parents) return UCN_ERR_ARGUMENT;
     if(reauth->config.link_generation<n->facts.link_generation || !d->root->neighbor_fenced[peer])
@@ -271,6 +280,7 @@ ucn_result_t ucn_i_native_dynamic_stage(ucn_i_native_dynamic_t *d,uint16_t peer,
 {
     ucn_i_native_neighbor_t *old; bool drained=false,q=false; ucn_result_t r;
     if (!actor_idle(d,now) || peer>=d->root->neighbor_count || !next || d->pending[peer]) return UCN_ERR_STATE;
+    if(d->root->match && !borrowed_safe(next,d->root->match,sizeof(*d->root->match))) return UCN_ERR_ARGUMENT;
     old=&d->root->neighbors[peer];
     if (!d->reauth[peer] || ucn_i_native_reauth_session_current(d->reauth[peer],now,&d->established)!=UCN_OK ||
         !same_handle(d->established.session,next->config.session)) return UCN_ERR_STATE;
@@ -318,6 +328,13 @@ static UCN_I_STACK_PHASE ucn_result_t successor_endpoint(ucn_i_native_dynamic_t 
     scope.instance=b->instance; scope.slot=(uint16_t)(slot+1U); scope.generation=b->endpoint_generation[slot];
     r=ucn_native_backend_retired_service_requirements(d->native,e->service,e->source,scope,&req);
     if(r!=UCN_OK) return r;
+    if(b->match) {
+        for(uint16_t i=0;i<b->match->count;i++) {
+            const ucn_i_native_match_config_t *m=&b->match->relations[i].config;
+            if(m->control_slot==slot) { req.inbound=req.outbound=1; req.payload_bytes=UCN_I_MATCH_BYTES; break; }
+            if(m->data_slot==slot) { req.inbound=m->rx_enabled; req.outbound=m->tx_enabled; req.payload_bytes=m->type.payload_bytes; break; }
+        }
+    }
     if(c->origin_level+1U<e->minimum || c->origin_level+1U<req.minimum) return UCN_ERR_SECURITY;
     if(req.payload_bytes) {
         size_t bytes=9U+2U*b->width+32U+req.payload_bytes;

@@ -430,6 +430,14 @@ static int test_reverse_expiry_preserves_accepted_forward_obligation(void)
     count = UINT16_MAX;
     CHECK(ucn_i_route_retire_peer_history(&relay,&from_a,&count) == UCN_ERR_STATE);
     CHECK(count == UINT16_MAX);
+    {
+        /* H1 restart identifies the unchanged physical peer/link, not the
+         * old route's incidental cost/MTU. An actual pending reply still wins. */
+        ucn_i_route_link_ref_t changed_metrics=from_a;
+        ++changed_metrics.cost;
+        CHECK(ucn_i_route_retire_restart_history(&relay,&changed_metrics,4U,&count)==UCN_ERR_STATE);
+        CHECK(count==UINT16_MAX);
+    }
     CHECK(ucn_i_route_complete_rrep_forward(&relay, reply_action.completion, 0U) == UCN_OK);
     CHECK(ucn_i_route_retire_peer_history(&relay,&from_a,&count) == UCN_OK);
     CHECK(count == 1U);

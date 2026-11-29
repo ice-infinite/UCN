@@ -23,10 +23,12 @@ use ucn_types::{
 use ucn_wire::CommonHeader;
 #[cfg(feature = "route-data-runtime")]
 mod data;
-#[cfg(feature = "native-routed")]
-pub(crate) use data::NativeLineage;
+#[cfg(all(feature = "native-routed", feature = "peer-reauth"))]
+pub(crate) use data::OriginControlParents;
 #[cfg(feature = "route-data-runtime")]
 pub use data::*;
+#[cfg(feature = "native-routed")]
+pub(crate) use data::{NativeLineage, NativeOriginLineage};
 
 /// Caller-owned counters must remain unique across Capability and Route callers.
 /// 调用方计数器必须跨Capability/Route共享，不能在模块切换时重置。

@@ -2,6 +2,9 @@
 #include "internal/ucn_stack.h"
 
 #include "internal/ucn_checked.h"
+#if UCN_FEATURE_NATIVE_DYNAMIC_ENABLED
+#include "internal/ucn_routed_reauth.h"
+#endif
 
 #include <string.h>
 
@@ -272,10 +275,40 @@ ucn_result_t ucn_i_peer_reauth_encode(const ucn_i_peer_reauth_record_t *input,
     memcpy(output,input->canonical,UCN_I_PEER_REAUTH_RECORD_BYTES); return UCN_OK;
 }
 
+static bool peer_restart_wake_valid(const uint8_t *b)
+{
+    if(b[0]!=1U || bytes_nonzero(b+1U,3U) || !read_be32(b+4U) || read_be32(b+4U)==UINT32_MAX ||
+       !read_be16(b+56U) || bytes_nonzero(b+58U,2U) || !read_be32(b+60U) || !read_be64(b+64U) ||
+       bytes_nonzero(b+72U,8U) || read_be32(b+8U)==read_be32(b+32U) || !memcmp(b+16U,b+40U,16U)) return false;
+    for(size_t index=8U;index<=32U; index+=24U) {
+        bool all_ff=true;
+        if(!read_be32(b+index) || read_be32(b+index)==UINT32_MAX || !read_be32(b+index+4U) ||
+           !bytes_nonzero(b+index+8U,16U)) return false;
+        for(size_t j=0U;j<16U;j++) if(b[index+8U+j]!=255U) all_ff=false;
+        if(all_ff) return false;
+    }
+    return true;
+}
+
+ucn_result_t ucn_i_peer_restart_wake_decode(const uint8_t *in,size_t n,ucn_i_peer_restart_wake_t *out)
+{
+    if(!in || !out || ucn_i_ranges_overlap(in,n,out,sizeof(*out))) return UCN_ERR_ARGUMENT;
+    if(n!=UCN_I_PEER_RESTART_WAKE_BYTES || !peer_restart_wake_valid(in)) return UCN_ERR_MALFORMED;
+    memcpy(out->canonical,in,n); return UCN_OK;
+}
+
+ucn_result_t ucn_i_peer_restart_wake_encode(const ucn_i_peer_restart_wake_t *in,uint8_t *out,size_t n)
+{
+    if(!in || !out || ucn_i_ranges_overlap(in,sizeof(*in),out,n) || !peer_restart_wake_valid(in->canonical)) return UCN_ERR_ARGUMENT;
+    if(n<UCN_I_PEER_RESTART_WAKE_BYTES) return UCN_ERR_NO_SPACE;
+    memcpy(out,in->canonical,UCN_I_PEER_RESTART_WAKE_BYTES); return UCN_OK;
+}
+
 static bool peer_reauth_fragment_valid(const ucn_i_peer_reauth_fragment_t *v)
 {
     size_t offset,expected,i;
-    if (v == NULL || v->stage > 3U || v->transaction == 0U || v->total_bytes < 225U || v->total_bytes > 273U) return false;
+    if(v==NULL || !v->transaction || v->stage>4U) return false;
+    if(v->stage==4U ? (v->total_bytes<97U || v->total_bytes>145U) : (v->total_bytes<225U || v->total_bytes>273U)) return false;
     offset=(size_t)v->index*80U;
     if(offset >= v->total_bytes)return false;
     expected=v->total_bytes-offset;if(expected>80U)expected=80U;
@@ -475,11 +508,18 @@ ucn_result_t ucn_i_security_record_decode(
 
 static bool acl_rule_valid(const ucn_i_security_acl_rule_t *rule)
 {
+    bool service_opcode_valid = rule->protocol_opcode == 0U || ucn_i_protocol_opcode_valid(rule->protocol_opcode);
+#if UCN_FEATURE_NATIVE_DYNAMIC_ENABLED
+    /* Only valid in a service-scoped ACL. The C0 Registry stays unchanged. */
+    service_opcode_valid = service_opcode_valid ||
+        (rule->protocol_opcode >= UCN_I_ROUTED_REAUTH_FIRST_OPCODE &&
+         rule->protocol_opcode <= UCN_I_ROUTED_REAUTH_FIRST_OPCODE + 3U);
+#endif
     return bytes_nonzero(rule->peer_principal, UCN_I_SECURITY_PRINCIPAL_BYTES) &&
         bytes_nonzero(rule->context_fingerprint, UCN_I_SECURITY_FINGERPRINT_BYTES) &&
         rule->peer_binding_generation != 0U && rule->service_id != UINT16_MAX &&
         (rule->service_id != 0U || ucn_i_protocol_opcode_valid(rule->protocol_opcode)) &&
-        (rule->service_id == 0U || rule->protocol_opcode == 0U || ucn_i_protocol_opcode_valid(rule->protocol_opcode)) &&
+        (rule->service_id == 0U || service_opcode_valid) &&
         (rule->direction == UCN_I_SECURITY_ACCESS_INBOUND || rule->direction == UCN_I_SECURITY_ACCESS_OUTBOUND) &&
         bytes_zero(rule->reserved_zero, sizeof(rule->reserved_zero));
 }
@@ -669,9 +709,23 @@ static void clear_callback(ucn_i_security_owner_t *owner)
     memset(owner->callback_proof, 0, sizeof(owner->callback_proof));
 }
 
+typedef struct ucn_i_security_authenticated_prepare {
+    const void *call;
+    void *work;
+    const ucn_i_security_handle_t *required_fence;
+    const ucn_i_security_candidate_t *required_previous;
+    bool cold_origin;
+} ucn_i_security_authenticated_prepare_t;
+
+#if UCN_FEATURE_NATIVE_DYNAMIC_ENABLED
+static ucn_result_t verify_origin_recovery_identities(ucn_i_security_owner_t *,const void *,void *);
+#endif
+
 static ucn_result_t reauth_verify_identities(ucn_i_security_owner_t *owner,
-    const ucn_i_security_reauth_call_t *call, ucn_i_security_reauth_workspace_t *work)
+    const void *input, void *scratch)
 {
+    const ucn_i_security_reauth_call_t *call=input;
+    ucn_i_security_reauth_workspace_t *work=scratch;
     ucn_result_t result;
     memcpy(work->message, "UCN6-PEER-REAUTH-V2", 19U);
     memcpy(work->message + 19U, call->record->canonical, 208U);
@@ -693,8 +747,7 @@ static ucn_result_t prepare_session(
     const ucn_i_security_durability_base_t *durability,
     uint64_t now_us,
     ucn_i_security_handle_t *handle_out,
-    const ucn_i_security_reauth_call_t *reauth,
-    ucn_i_security_reauth_workspace_t *reauth_work)
+    const ucn_i_security_authenticated_prepare_t *reauth)
 {
     ucn_i_security_handle_t handle;
     ucn_i_security_slot_t *slot;
@@ -754,6 +807,15 @@ static ucn_result_t prepare_session(
         owner_unlock(owner);
         return UCN_ERR_NO_SPACE;
     }
+    if(reauth && reauth->required_fence) {
+        uint16_t at;
+        if(!handle_matches(owner,reauth->required_fence,&at) ||
+           owner->sessions[at].phase!=UCN_I_SECURITY_SESSION_FENCED ||
+           memcmp(&owner->sessions[at].candidate,reauth->required_previous,sizeof(*candidate))) {
+            owner_unlock(owner);
+            return UCN_ERR_STATE;
+        }
+    }
     {
         uint16_t index;
 
@@ -771,8 +833,9 @@ static ucn_result_t prepare_session(
                  * ZH: 普通prepare保持唯一精确前驱；双签名续接可保留多个已围栏
                  * 历史槽，但不允许任何槽高于本端真实耐久历史。 */
                 if (reauth != NULL ?
-                    (existing->phase != UCN_I_SECURITY_SESSION_FENCED ||
-                     existing->candidate.session_generation > durability->prior_session_generation) :
+                    (reauth->cold_origin || existing->phase != UCN_I_SECURITY_SESSION_FENCED ||
+                     existing->candidate.session_generation > durability->prior_session_generation ||
+                     (reauth->required_fence && index!=reauth->required_fence->slot)) :
                     (peer_session_found ||
                      (existing->phase != UCN_I_SECURITY_SESSION_ACTIVE &&
                       existing->phase != UCN_I_SECURITY_SESSION_FENCED) ||
@@ -804,7 +867,14 @@ static ucn_result_t prepare_session(
     gate_result = ucn_i_callback_gate_enter(owner->provider_gate,
                                              &owner->callback_claim);
     if (gate_result == UCN_OK) {
-        result = reauth == NULL ? UCN_OK : reauth_verify_identities(owner, reauth, reauth_work);
+        result=UCN_OK;
+        if(reauth) {
+#if UCN_FEATURE_NATIVE_DYNAMIC_ENABLED
+            if(reauth->required_fence || reauth->cold_origin) result=verify_origin_recovery_identities(owner,reauth->call,reauth->work);
+            else
+#endif
+            result=reauth_verify_identities(owner,reauth->call,reauth->work);
+        }
         if (result == UCN_OK) {
             result = owner->provider.verify_session(
                 owner->provider.context, &owner->callback_candidate,
@@ -876,7 +946,7 @@ ucn_result_t ucn_i_security_prepare_static_session(ucn_i_security_owner_t *owner
     const ucn_i_security_durability_base_t *durability, uint64_t now_us,
     ucn_i_security_handle_t *out)
 {
-    return prepare_session(owner, candidate, proof, proof_bytes, durability, now_us, out, NULL, NULL);
+    return prepare_session(owner, candidate, proof, proof_bytes, durability, now_us, out, NULL);
 }
 
 static bool borrowed_output_disjoint_locked(const ucn_i_security_owner_t *owner,
@@ -1014,6 +1084,7 @@ ucn_result_t ucn_i_security_prepare_reauth_session(ucn_i_security_owner_t *owner
     ucn_i_security_handle_t *out)
 {
     ucn_result_t result; bool fenced;
+    const ucn_i_security_authenticated_prepare_t grant={call,work,NULL,NULL,false};
     if (!reauth_ranges_valid(owner, call, work, out)) { return UCN_ERR_ARGUMENT; }
     result = owner_lock(owner); if (result != UCN_OK) { return result; }
     if (!borrowed_output_disjoint_locked(owner, work, sizeof(*work)) ||
@@ -1026,8 +1097,124 @@ ucn_result_t ucn_i_security_prepare_reauth_session(ucn_i_security_owner_t *owner
     memcpy(work->proof + call->challenge_proof_bytes, call->response_proof, call->response_proof_bytes);
     return prepare_session(owner, call->candidate, work->proof,
         (size_t)call->challenge_proof_bytes + call->response_proof_bytes,
-        call->durability, call->now_us, out, call, work);
+        call->durability, call->now_us, out, &grant);
 }
+
+#if UCN_FEATURE_NATIVE_DYNAMIC_ENABLED
+static ucn_result_t verify_origin_recovery_identities(ucn_i_security_owner_t *o,const void *input,void *scratch)
+{
+    const ucn_i_security_origin_recovery_call_t *call=input;
+    ucn_i_security_origin_recovery_workspace_t *work=scratch;
+    const size_t domain=sizeof(UCN_I_ROUTED_REAUTH_V2_SIGN_DOMAIN)-1U;
+    ucn_result_t result;
+    work->message[domain+1U]=1U;
+    result=call->verify_identity(call->verify_context,work->message+domain+48U,
+        work->message,sizeof(work->message),o->callback_proof,call->proof_bytes);
+    if(result!=UCN_OK) return result;
+    work->message[domain+1U]=2U;
+    return call->verify_identity(call->verify_context,work->message+domain+24U,
+        work->message,sizeof(work->message),o->callback_proof+call->proof_bytes,call->proof_bytes);
+}
+
+static bool origin_recovery_ranges(const ucn_i_security_owner_t *o,const ucn_i_security_origin_recovery_call_t *call,
+    ucn_i_security_origin_recovery_workspace_t *work,const ucn_i_security_handle_t *out)
+{
+    if(!o || !call || !work || !out || !call->verify_identity || call->initiator>1U ||
+       call->proof_bytes<16U || call->proof_bytes>64U || ucn_i_ranges_overlap(o,sizeof(*o),work,sizeof(*work)) ||
+       ucn_i_ranges_overlap(o,sizeof(*o),out,sizeof(*out)) || ucn_i_ranges_overlap(work,sizeof(*work),out,sizeof(*out)))
+        return false;
+#define DISJOINT(p,n) ((p)!=NULL && !ucn_i_ranges_overlap((p),(n),o,sizeof(*o)) && \
+    !ucn_i_ranges_overlap((p),(n),work,sizeof(*work)) && !ucn_i_ranges_overlap((p),(n),out,sizeof(*out)))
+    return DISJOINT(call,sizeof(*call)) && DISJOINT(call->candidate,sizeof(*call->candidate)) &&
+        DISJOINT(call->native_old,sizeof(*call->native_old)) && DISJOINT(call->actual,sizeof(*call->actual)) &&
+        DISJOINT(call->local_record,UCN_I_SECURITY_RECORD_BYTES) && DISJOINT(call->expected_v1_successor_digest,32U) &&
+        DISJOINT(call->durability,sizeof(*call->durability)) && DISJOINT(call->record,sizeof(*call->record)) &&
+        DISJOINT(call->challenge_proof,call->proof_bytes) && DISJOINT(call->response_proof,call->proof_bytes);
+#undef DISJOINT
+}
+
+static bool origin_recovery_history(const ucn_i_security_candidate_t *candidate,const uint8_t *record,size_t generation,
+    size_t key,size_t digest)
+{
+    return candidate->session_generation==read_be32(record+generation) &&
+        candidate->origin_tx.key_generation==read_be32(record+key) &&
+        candidate->origin_rx.key_generation==read_be32(record+key) &&
+        !memcmp(candidate->transcript_digest,record+digest,32U);
+}
+
+static bool origin_recovery_identity(const ucn_i_security_candidate_t *base,const ucn_i_security_candidate_t *c,
+    const uint8_t *record,bool initiator)
+{
+    return c->hop_profile==UCN_I_HOP_PROFILE_H0 && c->address_width==record[2] &&
+        c->link_generation==base->link_generation && c->policy_generation==base->policy_generation &&
+        c->origin_level==base->origin_level &&
+        c->origin_tx.suite_id==record[3] && c->origin_rx.suite_id==record[3] &&
+        c->origin_tx.key_id==read_be16(record+(initiator?10U:12U)) &&
+        c->origin_rx.key_id==read_be16(record+(initiator?12U:10U)) &&
+        !memcmp(&c->local,&base->local,sizeof(c->local)) && !memcmp(&c->peer,&base->peer,sizeof(c->peer));
+}
+
+static UCN_I_STACK_PHASE bool origin_recovery_valid(const ucn_i_security_owner_t *o,
+    const ucn_i_security_origin_recovery_call_t *call,ucn_i_security_origin_recovery_workspace_t *work,bool cold)
+{
+    const ucn_i_security_candidate_t *c=call->candidate,*base=call->native_old;
+    const uint8_t *b=call->record->canonical;
+    const size_t domain=sizeof(UCN_I_ROUTED_REAUTH_V2_SIGN_DOMAIN)-1U;
+    uint64_t expiry,lifetime=read_be64(b+136U);
+    if(!candidate_valid(c,o->address_width,call->now_us) || b[1]!=2U || b[2]!=o->address_width ||
+       read_be32(b+4U)!=o->realm_id || !call->started_us || call->started_us>call->now_us ||
+       call->started_us>UINT64_MAX-lifetime || !call->parent_deadline_us ||
+       c->session_generation!=read_be32(b+104U) || c->origin_tx.key_generation!=read_be32(b+108U) ||
+       c->origin_rx.key_generation!=read_be32(b+108U) ||
+       (cold?(!call->initiator || !bytes_zero((const uint8_t *)&call->native_fence,sizeof(call->native_fence))):
+             call->native_fence.session_generation!=base->session_generation) ||
+       !reauth_binding_matches(&base->local,b+(call->initiator?16U:40U)) ||
+       !reauth_binding_matches(&base->peer,b+(call->initiator?40U:16U)) ||
+       !origin_recovery_identity(base,c,b,call->initiator!=0U) ||
+       !origin_recovery_identity(base,base,b,call->initiator!=0U) ||
+       !origin_recovery_identity(base,call->actual,b,call->initiator!=0U) ||
+       !origin_recovery_history(base,b,144U,148U,152U) ||
+       !origin_recovery_history(call->actual,b,call->initiator?64U:144U,call->initiator?68U:148U,call->initiator?72U:152U) ||
+       memcmp(call->expected_v1_successor_digest,b+72U,32U) ||
+       call->durability->prior_session_generation!=call->actual->session_generation) return false;
+    expiry=call->started_us+lifetime;
+    if(expiry>call->parent_deadline_us) expiry=call->parent_deadline_us;
+    if(c->expires_at_us!=expiry || ucn_i_security_record_encode(o->realm_id,call->actual,work->message)!=UCN_OK ||
+       memcmp(work->message,call->local_record,UCN_I_SECURITY_RECORD_BYTES)) return false;
+    memcpy(work->message,UCN_I_ROUTED_REAUTH_V2_SIGN_DOMAIN,domain);
+    if(ucn_i_routed_reauth_v2_record_encode(call->record,work->message+domain,UCN_I_ROUTED_REAUTH_V2_RECORD_BYTES)!=UCN_OK ||
+       ucn_i_sha256_256(work->message,sizeof(work->message),work->digest,&work->hash)!=UCN_OK) return false;
+    return !memcmp(c->transcript_digest,work->digest,32U) && !memcmp(c->origin_fingerprint,work->digest,16U);
+}
+
+static UCN_I_STACK_PHASE ucn_result_t prepare_origin_recovery(ucn_i_security_owner_t *o,
+    const ucn_i_security_origin_recovery_call_t *call,ucn_i_security_origin_recovery_workspace_t *work,
+    ucn_i_security_handle_t *out,bool cold)
+{
+    ucn_i_security_authenticated_prepare_t auth;
+    ucn_result_t result;
+    if(!origin_recovery_ranges(o,call,work,out)) return UCN_ERR_ARGUMENT;
+    result=owner_lock(o); if(result!=UCN_OK) return result;
+    if(!borrowed_output_disjoint_locked(o,work,sizeof(*work)) || !borrowed_output_disjoint_locked(o,out,sizeof(*out)))
+        result=UCN_ERR_ARGUMENT;
+    owner_unlock(o); if(result!=UCN_OK) return result;
+    if(!origin_recovery_valid(o,call,work,cold)) return UCN_ERR_SECURITY;
+    memcpy(work->proof,call->challenge_proof,call->proof_bytes);
+    memcpy(work->proof+call->proof_bytes,call->response_proof,call->proof_bytes);
+    auth=(ucn_i_security_authenticated_prepare_t){call,work,cold?NULL:&call->native_fence,call->native_old,cold};
+    return prepare_session(o,call->candidate,work->proof,(size_t)call->proof_bytes*2U,call->durability,call->now_us,out,&auth);
+}
+
+ucn_result_t ucn_i_security_prepare_origin_recovery(ucn_i_security_owner_t *o,
+    const ucn_i_security_origin_recovery_call_t *call,ucn_i_security_origin_recovery_workspace_t *work,
+    ucn_i_security_handle_t *out)
+{ return prepare_origin_recovery(o,call,work,out,false); }
+
+ucn_result_t ucn_i_security_prepare_origin_cold(ucn_i_security_owner_t *o,
+    const ucn_i_security_origin_recovery_call_t *call,ucn_i_security_origin_recovery_workspace_t *work,
+    ucn_i_security_handle_t *out)
+{ return prepare_origin_recovery(o,call,work,out,true); }
+#endif
 
 ucn_result_t ucn_i_security_bind_session_acl(ucn_i_security_owner_t *owner,
     ucn_i_security_handle_t session, const ucn_i_security_acl_rule_t *rules,
@@ -2845,9 +3032,9 @@ static bool c1_hop_ranges(ucn_i_security_owner_t *o,
  * owned. Every counter is the original Session counter, never a backend copy. */
 static ucn_result_t c1_hop_begin(ucn_i_security_owner_t *o,
     const ucn_i_security_handle_t *session, const ucn_i_security_current_facts_t *f,
-    const uint8_t *p, size_t n, ucn_i_security_packet_workspace_t *w, bool inbound)
+    const uint8_t *p, size_t n, ucn_i_security_packet_workspace_t *w, bool inbound, uint16_t maintenance_service)
 {
-    uint16_t slot_index, service;
+    uint16_t slot_index, service, opcode = 0U;
     ucn_i_security_slot_t *slot;
     ucn_result_t r = owner_lock(o);
     if (r != UCN_OK) { return r; }
@@ -2856,15 +3043,32 @@ static ucn_result_t c1_hop_begin(ucn_i_security_owner_t *o,
     }
     slot = &o->sessions[slot_index];
     if (n < c1_header_bytes(o->address_width) + 16U + (inbound ? 16U : 0U) ||
-        p[0] != 0x61U || (p[1] & 0x3FU) != 0U || (p[2] & 0x3FU) == 0U ||
-        (p[2] >> 6U) == 0U || (p[2] >> 6U) > 2U) {
+        p[0] != 0x61U || (p[2] & 0x3FU) == 0U) {
         owner_unlock(o); return UCN_ERR_MALFORMED;
     }
     service = read_be16(p + 3U + 2U * o->address_width);
+#if UCN_FEATURE_NATIVE_DYNAMIC_ENABLED
+    if (maintenance_service) {
+        size_t header = c1_header_bytes(o->address_width);
+        size_t body = n - header - (inbound ? 16U : 0U);
+        opcode = read_be16(p + header);
+        if (service != maintenance_service || (p[2] >> 6U) != 0U ||
+            body <= UCN_I_ROUTED_REAUTH_PREFIX_BYTES || body > UCN_I_ROUTED_REAUTH_MAX_PAYLOAD_BYTES ||
+            opcode < UCN_I_ROUTED_REAUTH_FIRST_OPCODE || opcode > UCN_I_ROUTED_REAUTH_FIRST_OPCODE + 3U ||
+            p[1] != (((opcode - UCN_I_ROUTED_REAUTH_FIRST_OPCODE) & 1U) ? 0x89U : 0x85U)) {
+            owner_unlock(o); return UCN_ERR_MALFORMED;
+        }
+    } else
+#else
+    if (maintenance_service) { owner_unlock(o); return UCN_ERR_UNSUPPORTED; }
+#endif
+    if ((p[1] & 0x3FU) != 0U || (p[2] >> 6U) == 0U || (p[2] >> 6U) > 2U) {
+        owner_unlock(o); return UCN_ERR_MALFORMED;
+    }
     if (slot->phase != UCN_I_SECURITY_SESSION_ACTIVE ||
         slot->candidate.hop_profile != UCN_I_HOP_PROFILE_H1 ||
         !current_facts_match(slot, f) || !service || service == UINT16_MAX ||
-        !acl_rule_matches(o, slot, slot->candidate.hop_fingerprint, service, 0U,
+        !acl_rule_matches(o, slot, slot->candidate.hop_fingerprint, service, opcode,
             inbound ? UCN_I_SECURITY_ACCESS_INBOUND : UCN_I_SECURITY_ACCESS_OUTBOUND) ||
         o->next_operation_id == UINT32_MAX ||
         (!inbound && slot->hop_tx_highest_reserved == UINT32_MAX)) {
@@ -2872,6 +3076,7 @@ static ucn_result_t c1_hop_begin(ucn_i_security_owner_t *o,
     }
     memset(w, 0, sizeof(*w));
     memcpy(w->packet, p, n);
+    w->control_frame.opcode = opcode;
     w->packet_state.packet_before_hop_bytes = inbound ? n - 16U : n;
     w->packet_state.hop_sequence = inbound ? read_be32(p + n - 16U) : slot->hop_tx_highest_reserved + 1U;
     if (!w->packet_state.hop_sequence) { owner_unlock(o); return UCN_ERR_MALFORMED; }
@@ -2922,7 +3127,7 @@ static ucn_result_t c1_hop_finish(ucn_i_security_owner_t *o,
         memcmp(&o->callback_candidate, &w->candidate, sizeof(w->candidate)) != 0 ||
         !current_facts_match(slot, f) ||
         !acl_rule_matches(o, slot, slot->candidate.hop_fingerprint,
-            read_be16(w->packet + 3U + 2U * o->address_width), 0U,
+            read_be16(w->packet + 3U + 2U * o->address_width), w->control_frame.opcode,
             inbound ? UCN_I_SECURITY_ACCESS_INBOUND : UCN_I_SECURITY_ACCESS_OUTBOUND)) { r = UCN_ERR_STATE; }
     if (r == UCN_OK && inbound) {
         memset(w->digest, 0, 16U); memcpy(w->digest, w->hop_verify.hop_tag, 12U);
@@ -2931,31 +3136,31 @@ static ucn_result_t c1_hop_finish(ucn_i_security_owner_t *o,
     clear_callback(o); owner_unlock(o); return r;
 }
 
-ucn_result_t ucn_i_security_c1_hop_wrap(ucn_i_security_owner_t *o,
+static ucn_result_t c1_hop_wrap(ucn_i_security_owner_t *o,
     ucn_i_security_handle_t session, const ucn_i_security_current_facts_t *f,
     const uint8_t *p, size_t n, ucn_i_security_packet_workspace_t *w,
-    uint8_t *out, size_t cap, size_t *written)
+    uint8_t *out, size_t cap, size_t *written, uint16_t maintenance_service)
 {
     ucn_result_t r;
     if (!c1_hop_ranges(o, f, p, n, w, out, cap) || written == NULL ||
         !c1_hop_ranges(o, f, p, n, w, written, sizeof(*written)) ||
         ucn_i_ranges_overlap(out, cap, written, sizeof(*written))) { return UCN_ERR_ARGUMENT; }
     if (n > UCN_ADAPTER_FRAME_BYTES - 16U || cap < n + 16U) { return UCN_ERR_NO_SPACE; }
-    r = c1_hop_begin(o, &session, f, p, n, w, false);
+    r = c1_hop_begin(o, &session, f, p, n, w, false, maintenance_service);
     if (r != UCN_OK) { return r; }
     r = c1_hop_finish(o, f, w, false);
     if (r == UCN_OK) { memcpy(out, w->packet, n + 16U); *written = n + 16U; }
     return r;
 }
 
-ucn_result_t ucn_i_security_c1_hop_open(ucn_i_security_owner_t *o,
+static ucn_result_t c1_hop_open(ucn_i_security_owner_t *o,
     ucn_i_security_handle_t session, const ucn_i_security_current_facts_t *f,
     const uint8_t *p, size_t n, ucn_i_security_packet_workspace_t *w,
-    ucn_i_security_hop_replay_handle_t *out)
+    ucn_i_security_hop_replay_handle_t *out, uint16_t maintenance_service)
 {
     ucn_result_t r;
     if (!c1_hop_ranges(o, f, p, n, w, out, sizeof(*out))) { return UCN_ERR_ARGUMENT; }
-    r = c1_hop_begin(o, &session, f, p, n, w, true);
+    r = c1_hop_begin(o, &session, f, p, n, w, true, maintenance_service);
     if (r != UCN_OK) { return r; }
     r = c1_hop_finish(o, f, w, true);
     if (r == UCN_OK) {
@@ -2966,6 +3171,38 @@ ucn_result_t ucn_i_security_c1_hop_open(ucn_i_security_owner_t *o,
     }
     return r;
 }
+
+ucn_result_t ucn_i_security_c1_hop_wrap(ucn_i_security_owner_t *o,
+    ucn_i_security_handle_t session, const ucn_i_security_current_facts_t *f,
+    const uint8_t *p, size_t n, ucn_i_security_packet_workspace_t *w,
+    uint8_t *out, size_t cap, size_t *written)
+{ return c1_hop_wrap(o, session, f, p, n, w, out, cap, written, 0U); }
+
+ucn_result_t ucn_i_security_c1_hop_open(ucn_i_security_owner_t *o,
+    ucn_i_security_handle_t session, const ucn_i_security_current_facts_t *f,
+    const uint8_t *p, size_t n, ucn_i_security_packet_workspace_t *w,
+    ucn_i_security_hop_replay_handle_t *out)
+{ return c1_hop_open(o, session, f, p, n, w, out, 0U); }
+
+#if UCN_FEATURE_NATIVE_DYNAMIC_ENABLED
+ucn_result_t ucn_i_security_c1_origin_control_wrap(ucn_i_security_owner_t *o,
+    ucn_i_security_handle_t session, const ucn_i_security_current_facts_t *f, uint16_t service,
+    const uint8_t *p, size_t n, ucn_i_security_packet_workspace_t *w,
+    uint8_t *out, size_t cap, size_t *written)
+{
+    if (!service || service == UINT16_MAX) return UCN_ERR_ARGUMENT;
+    return c1_hop_wrap(o, session, f, p, n, w, out, cap, written, service);
+}
+
+ucn_result_t ucn_i_security_c1_origin_control_open(ucn_i_security_owner_t *o,
+    ucn_i_security_handle_t session, const ucn_i_security_current_facts_t *f, uint16_t service,
+    const uint8_t *p, size_t n, ucn_i_security_packet_workspace_t *w,
+    ucn_i_security_hop_replay_handle_t *out)
+{
+    if (!service || service == UINT16_MAX) return UCN_ERR_ARGUMENT;
+    return c1_hop_open(o, session, f, p, n, w, out, service);
+}
+#endif
 
 static void c0_nonce_input_encode(
     const ucn_i_security_slot_t *slot,

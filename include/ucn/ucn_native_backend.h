@@ -21,6 +21,15 @@ typedef struct ucn_native_borrowed_range {
     const void *address;
     size_t bytes;
 } ucn_native_borrowed_range_t;
+/* Optional pre-enqueue snapshot. Only Native's serialized step publishes
+ * grants; retirement under the Facade lock invalidates the exact generation.
+ * No backend callback/crypto/owner lock is invoked under the Facade lock. */
+typedef struct ucn_native_publish_gate {
+    ucn_native_target_t target;
+    uint64_t until;
+    uint32_t generation;
+    uint16_t service;
+} ucn_native_publish_gate_t;
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -73,5 +82,8 @@ struct ucn_native_backend {
      * Scope zero is only local delivery, never a remote authentication grant. */
     ucn_result_t (*validate)(void *, const ucn_native_scope_t *,
         const ucn_native_source_t *, uint16_t, uint8_t, uint64_t, uint8_t[16]);
+    const ucn_native_publish_gate_t *publish_gates;
+    uint16_t publish_gate_count;
+    ucn_native_borrowed_range_t gate_owner;
 };
 #endif

@@ -69,13 +69,29 @@
     "fragment_prefix_bytes":18,"fragment":"version8/stage8/index8/count8/total16/offset16/chunk8=80/reserved8/transaction64 || chunk; fixed chunk80 fits existing Echo98+C0-header receive guarantee for each address class, ordered whole-event retries; authenticated logical message, not independently authenticated fragments",
     "history_extension":"offset156 initiator_origin32,160 initiator_hop32,164 responder_session32,168 responder_origin32,172 responder_hop32,176 responder_digest32; responder extension zero only in Hello",
     "logical":"record208 || proof_length8 || exact identity signature; proof size frozen by local product policy; 225..273 bytes, 3 or 4 chunks; one fixed assembly and one physical TX holder; 127/128 B A1 supported",
-    "precondition":"both exact live Identity Binding handles and current Realm Authority; real durable predecessor Session; old sessions fenced, RX disabled and empty, all TX tokens retired; fixed known pair only, not discovery or arbitrary unbound admission",
-    "freshness":"nonzero product-fresh local nonces captured in Runtime constructor; original absolute half-open handshake deadline never renewed; session expiry=min(original_start+frozen_session_duration, both local Binding deadlines, local Authority deadline); no Binding/Authority persistence or lease renewal",
+    "precondition":"both exact current Identity Bindings and Realm Authority; real durable predecessor Session; normal re-open requires predecessor fenced and physical work retired before the attempt; silent profile listens without fencing until its own fresh Challenge/Response is verified, then retires only the exact predecessor before persistence; fixed known pair only",
+    "freshness":"nonzero product-fresh local nonces; cold endpoint captures before transmission; passive live endpoint captures only after verified Wake/Hello and before establishing the absolute half-open attempt deadline, bounded by the pinned listening deadline; no retry renews it; session expiry=min(attempt_start+frozen_session_duration, both local Binding deadlines, local Authority deadline); no Binding/Authority lease renewal",
     "generations":"fresh mutual signatures bind both exact durable histories; next Session/Origin/Hop = checked max(both predecessors)+1; local predecessor must equal actual Foundation baseline; same Session with unequal history is rejected; greater Session must have strictly greater key generations; generic static Session API retains exact +1; fixed consecutive directional key slots and suites, no rollback",
     "publication":"initiator proof+responder proof retained; initiator Session reload before Response physical submit, responder Session reload before signed Accept; new Context SHA256(signature_domain||record(stage=2)), split into Origin/Hop fingerprints; paired proof is fixed-size challenge signature || response signature, at most128 bytes",
     "retry":"immutable signed bytes, per-phase total physical submit cap including NOT_SUBMITTED, separate bounded Provider callback budget; one real token at a time; UNKNOWN cannot be erased; duplicates never reset total cap/deadline",
-    "scope":"C strict canonical structural codec plus shared vectors; Rust single-known-pair actual Identity/Foundation/Security/Adapter runtime with automatic Capability handoff and signed asymmetric durable recovery; session() is local live result only, not atomic two-end activation; final Accept cache remains until authenticated peer Capability evidence or original deadline; one atomic RX demux and rotating send/retire lanes; production and arbitrary multi-peer Root remain HOLD",
+    "scope":"C/Rust canonical codec, exact known-pair Identity/Foundation/Security/Adapter execution and authenticated Capability handoff, including the silent restart Host profile; session() is local live result only, not atomic two-end activation; retries retain actual holders; production trust/Flash and unconstrained discovery are outside Host validation",
     "ordinary_data_header_added_bytes":0
+  },
+  "peer_restart_wake": {
+    "opcode":27,"version":1,"body_bytes":80,"fragment_stage":4,"fragment_prefix_bytes":18,"fragment_count":2,"chunk_bytes":80,
+    "wire":"C0/O0/H0/Control/Q2/Request/BestEffort, bound distinct addresses, HopLimit=1, outer transaction equals nonce; never forwarded",
+    "layout":"version8/zero24/realm32/sender(address32,binding32,principal16)/receiver(address32,binding32,principal16)/sender_link_id16/zero16/sender_link_generation32/nonce64/zero64; integers big-endian",
+    "signature_domain":"UCN6-PEER-RESTART-WAKE-V1",
+    "logical":"canonical body80 || proof_length8 || exact Manifest identity proof16..64; independently bounded local restart lane; never use the old H1 keys to verify Wake",
+    "effect":"verify configured responder and trigger fixed initiator's fresh Peer Reauth V2 Hello only; no fence, capability, durability or authority from Wake or Hello alone",
+    "live_fence":"initiator verifies signed Challenge binding its fresh local nonce; responder verifies signed Response binding its fresh local nonce; then fence and physically retire the exact predecessor before durable successor publication",
+    "ordinary_data_header_added_bytes":0,"a1_fragment_bytes_proof16":[127,64],"a1_fragment_bytes_proof64":[127,112],
+    "golden":{
+      "body_hex":"0100000000000001000000090000000233333333333333333333333333333333000000080000000322222222222222222222222222222222000200000000001201020304050607080000000000000000",
+      "signed_input_sha256":"1D4FCBBE0C53F233386E4F07AFCDBCFC32875C5E6B0DBE04288118A75DD54B1D",
+      "first_header_proof16":"010400020061000050000102030405060708",
+      "last_header_proof64":"010401020091005050000102030405060708"
+    }
   },
   "capability_fragmentation": {
     "opcode":264,"metadata_bytes":6,"count":2,"fragmentable_opcodes":[259,261],"logical_bytes":[68,75],

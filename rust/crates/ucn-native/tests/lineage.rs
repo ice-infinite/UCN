@@ -25,6 +25,7 @@ fn scope(generation: u32) -> BackendScope {
     }
 }
 struct Control {
+    gate: Cell<Option<&'static dyn ucn_native::PublicationGate>>,
     pending: Cell<bool>,
     sequence: Cell<u32>,
     scope: Cell<BackendScope>,
@@ -36,6 +37,9 @@ struct Control {
 }
 struct Port(&'static Control);
 impl Backend for Port {
+    fn publication_gate(&self) -> Option<&'static dyn ucn_native::PublicationGate> {
+        self.0.gate.get()
+    }
     fn supports(&self, s: SecurityMinimum) -> bool {
         s == SecurityMinimum::OriginAuth
     }
@@ -138,6 +142,7 @@ fn channel() -> Channel {
 }
 fn control() -> &'static Control {
     Box::leak(Box::new(Control {
+        gate: Cell::new(None),
         pending: Cell::new(true),
         sequence: Cell::new(100),
         scope: Cell::new(scope(3)),
@@ -188,6 +193,41 @@ fn maintenance_requires_running_owned_lifecycle_and_retires_old_targets() {
 }
 
 struct Batch(bool);
+struct FirstTyped;
+impl ucn_native::PublicationGate for FirstTyped {
+    fn covers(&self, service: ServiceId, target: Destination) -> bool {
+        service.get() == 0x40 && target.address == source(1).address
+    }
+    fn check(&self, _: ServiceId, _: Destination, _: u64) -> Result<()> {
+        Ok(())
+    }
+}
+#[test]
+fn typed_and_raw_local_events_retire_independently_in_the_same_root() {
+    let ctl = control();
+    ctl.pending.set(false);
+    ctl.gate.set(Some(&FirstTyped));
+    let inbox = Box::leak(Box::new(Inbox::<4>::new()));
+    let mut raw = channel();
+    raw.id = 2;
+    raw.service = ServiceId::new(0x41).unwrap();
+    let mut root =
+        NativeRoot::new_typed(Box::leak(Box::new(Port(ctl))), inbox, 9, &[channel(), raw]).unwrap();
+    root.enable_lifecycle(Box::leak(Box::new(LifecycleStorage::new())))
+        .unwrap();
+    let typed_handler = Box::leak(Box::new(Handler(Cell::new(0))));
+    let raw_handler = Box::leak(Box::new(Handler(Cell::new(0))));
+    inbox.subscribe(1, typed_handler).unwrap();
+    inbox.subscribe(2, raw_handler).unwrap();
+    root.start(10).unwrap();
+    for id in [1, 2] {
+        inbox.publish(inbox.publisher(id).unwrap(), &[7]).unwrap();
+    }
+    root.maintain(Batch(false), 11).unwrap();
+    assert_eq!(root.dispatch(12, 4), Ok(1));
+    assert_eq!(typed_handler.0.get(), 0);
+    assert_eq!(raw_handler.0.get(), 1);
+}
 impl BackendMaintenance<Batch> for Port {
     type Output = ();
     fn maintain<const N: usize>(

@@ -4,6 +4,7 @@
 #include "internal/ucn_owner.h"
 #include "internal/ucn_control_wire.h"
 #include "internal/ucn_digest.h"
+#include "internal/ucn_routed_reauth.h"
 #include "ucn/ucn_config.h"
 
 #define UCN_I_SECURITY_SCHEMA UINT16_C(1)
@@ -17,6 +18,11 @@
 #define UCN_I_SECURITY_TRANSCRIPT_BYTES 32U
 #define UCN_I_SECURITY_SESSION_ACL_MAX 64U
 #define UCN_I_PEER_REAUTH_RECORD_BYTES 208U
+#define UCN_I_PEER_RESTART_WAKE_BYTES 80U
+#define UCN_I_PEER_RESTART_WAKE_DOMAIN "UCN6-PEER-RESTART-WAKE-V1"
+typedef struct ucn_i_peer_restart_wake { uint8_t canonical[UCN_I_PEER_RESTART_WAKE_BYTES]; } ucn_i_peer_restart_wake_t;
+ucn_result_t ucn_i_peer_restart_wake_decode(const uint8_t *,size_t,ucn_i_peer_restart_wake_t *);
+ucn_result_t ucn_i_peer_restart_wake_encode(const ucn_i_peer_restart_wake_t *,uint8_t *,size_t);
 /* EN: Canonical structural bytes only, never an authenticated peer or Session.
  * 中文：仅规范结构字节，不是已认证邻居或Session。 */
 typedef struct ucn_i_peer_reauth_record {
@@ -538,6 +544,25 @@ typedef struct ucn_i_security_reauth_workspace {
     uint8_t proof[UCN_I_SECURITY_PROOF_BYTES];
 } ucn_i_security_reauth_workspace_t;
 
+/* Exact independent Origin Recovery V2 request. The separately fenced Native
+ * slot is the common low lineage; actual is this node's durable predecessor. */
+typedef struct ucn_i_security_origin_recovery_call {
+    const ucn_i_security_candidate_t *candidate,*actual,*native_old;
+    const uint8_t *local_record,*expected_v1_successor_digest;
+    const ucn_i_security_durability_base_t *durability;
+    const ucn_i_routed_reauth_v2_record_t *record;
+    const uint8_t *challenge_proof,*response_proof;
+    ucn_i_security_handle_t native_fence;
+    void *verify_context;
+    ucn_result_t (*verify_identity)(void *,const uint8_t[16],const uint8_t *,size_t,const uint8_t *,uint8_t);
+    uint64_t started_us,parent_deadline_us,now_us;
+    uint8_t initiator,proof_bytes;
+} ucn_i_security_origin_recovery_call_t;
+typedef struct ucn_i_security_origin_recovery_workspace {
+    ucn_i_sha256_workspace_t hash;
+    uint8_t message[UCN_I_ROUTED_REAUTH_V2_MESSAGE_BYTES],digest[32],proof[UCN_I_SECURITY_PROOF_BYTES];
+} ucn_i_security_origin_recovery_workspace_t;
+
 /* EN: Context resolution may decode a complete C0 header and stage both
  * result DTOs.  Keep that bounded storage caller-owned so MCU task stacks do
  * not depend on the selected address width or security profile.
@@ -686,6 +711,12 @@ ucn_result_t ucn_i_security_prepare_static_session(
 ucn_result_t ucn_i_security_prepare_reauth_session(ucn_i_security_owner_t *owner,
     const ucn_i_security_reauth_call_t *call, ucn_i_security_reauth_workspace_t *workspace,
     ucn_i_security_handle_t *handle_out);
+ucn_result_t ucn_i_security_prepare_origin_recovery(ucn_i_security_owner_t *,
+    const ucn_i_security_origin_recovery_call_t *,ucn_i_security_origin_recovery_workspace_t *,
+    ucn_i_security_handle_t *);
+ucn_result_t ucn_i_security_prepare_origin_cold(ucn_i_security_owner_t *,
+    const ucn_i_security_origin_recovery_call_t *,ucn_i_security_origin_recovery_workspace_t *,
+    ucn_i_security_handle_t *);
 ucn_result_t ucn_i_security_peer_is_fenced(ucn_i_security_owner_t *owner,
     const ucn_i_security_binding_t *local, const ucn_i_security_binding_t *peer, bool *out);
 /* Trusted product policy, not network authentication: bind immutable borrowed
@@ -881,6 +912,16 @@ ucn_result_t ucn_i_security_c1_hop_wrap(ucn_i_security_owner_t *,
     uint8_t *, size_t, size_t *);
 ucn_result_t ucn_i_security_c1_hop_open(ucn_i_security_owner_t *,
     ucn_i_security_handle_t, const ucn_i_security_current_facts_t *,
+    const uint8_t *, size_t, ucn_i_security_packet_workspace_t *,
+    ucn_i_security_hop_replay_handle_t *);
+/* Explicit O0/H1 maintenance control only. These are not authority proofs:
+ * final delivery must verify the end-to-end identity transcript separately. */
+ucn_result_t ucn_i_security_c1_origin_control_wrap(ucn_i_security_owner_t *,
+    ucn_i_security_handle_t, const ucn_i_security_current_facts_t *, uint16_t,
+    const uint8_t *, size_t, ucn_i_security_packet_workspace_t *,
+    uint8_t *, size_t, size_t *);
+ucn_result_t ucn_i_security_c1_origin_control_open(ucn_i_security_owner_t *,
+    ucn_i_security_handle_t, const ucn_i_security_current_facts_t *, uint16_t,
     const uint8_t *, size_t, ucn_i_security_packet_workspace_t *,
     ucn_i_security_hop_replay_handle_t *);
 /* Exact immutable Session context check, not a generic ACL fingerprint match.

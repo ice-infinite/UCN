@@ -57,6 +57,44 @@ NATIVE_PRIVATE_PREFIXES = tuple(NATIVE_LEAF_PREFIXES.values()) + (
     "ucn_i_native_routed_", "ucn_i_native_session_",
     "ucn_product_boot_",
 )
+NATIVE_MATCH_PREFIXES = ("ucn_i_native_match_", "ucn_i_match_")
+NATIVE_MATCH_PRIVATE = {"ucn_i_native_match_attach", "ucn_i_native_routed_handoff_origin"} | {
+    "ucn_i_match_" + name for name in (
+        "accept", "channel", "command_current", "data_ok", "deadline", "decode", "drive", "encode",
+        "fence_endpoints", "frame_budget",
+        "holder_ok", "origin_group_check", "origin_policy_check", "parent", "private", "receive", "refresh", "stage", "start",
+    )
+}
+ROUTED_REAUTH_CODEC = {
+    "ucn_i_routed_reauth_record_decode", "ucn_i_routed_reauth_record_encode",
+    "ucn_i_routed_reauth_fragment_decode", "ucn_i_routed_reauth_fragment_encode",
+    "ucn_i_routed_reauth_v2_record_decode", "ucn_i_routed_reauth_v2_record_encode",
+    "ucn_i_routed_reauth_capsule_decode",
+}
+ROUTED_REAUTH_PRIVATE = {
+    "ucn_i_routed_reauth_carrier_enable", "ucn_i_routed_reauth_carrier_send",
+    "ucn_i_routed_reauth_attach", "ucn_i_routed_reauth_start", "ucn_i_routed_reauth_step",
+    "ucn_i_routed_reauth_rearm",
+    "ucn_i_routed_reauth_take_carrier", "ucn_i_routed_reauth_gate_enter", "ucn_i_routed_reauth_gate_leave",
+    "ucn_i_routed_reauth_carrier_current",
+    "ucn_i_routed_reauth_load_base", "ucn_i_routed_reauth_revalidate_base",
+    "ucn_i_routed_reauth_recover_base",
+    "ucn_i_routed_reauth_persist", "ucn_i_routed_reauth_finish",
+    "ucn_i_routed_reauth_capsule_prepare", "ucn_i_routed_reauth_capsule_load",
+    "ucn_i_routed_reauth_capsule_current", "ucn_i_routed_reauth_capsule_consume",
+    "ucn_i_routed_reauth_capsule_progress", "ucn_i_routed_reauth_cold_policy",
+    "ucn_i_routed_reauth_cold_attach", "ucn_i_routed_reauth_cold_attach_silent",
+    "ucn_i_routed_reauth_cold_start",
+    "ucn_i_routed_reauth_cold_take", "ucn_i_routed_reauth_load_cold_session",
+    "ucn_i_routed_reauth_after_capsule", "ucn_i_routed_reauth_discard_prepared",
+}
+ROUTED_SILENT_PRIVATE = {"ucn_i_native_routed_silent_" + verb for verb in
+                         ("attach", "current", "detach", "fence", "publish", "stage")}
+ROUTED_REAUTH_SECURITY = ROUTED_REAUTH_CODEC | {
+    "ucn_i_security_c1_origin_control_open", "ucn_i_security_c1_origin_control_wrap",
+    "ucn_i_security_prepare_origin_recovery",
+    "ucn_i_security_prepare_origin_cold",
+}
 NATIVE_PRODUCT_BOOT = {"libucn_native_product_boot.a", "ucn_native_product_boot.lib"}
 
 
@@ -72,6 +110,10 @@ def main() -> int:
     # GCC/Clang and MSVC.
     archives = sorted(build_dir.rglob("libucn*.a"))
     archives.extend(sorted(build_dir.rglob("ucn*.lib")))
+    cache = build_dir / "CMakeCache.txt"
+    dynamic = bool(cache.is_file() and re.search(
+        r"^UCN_FEATURE_NATIVE_DYNAMIC:BOOL=(?:ON|TRUE|1)$",
+        cache.read_text(encoding="utf-8"), re.M | re.I))
     errors: list[str] = []
     composition_dependencies = {
         "ucn_storage_required", "ucn_start", "ucn_step",
@@ -188,7 +230,9 @@ def main() -> int:
                 elif is_native_routed:
                     allowed = (symbol in {"ucn_i_native_routed_init", "ucn_i_native_routed_fence_session",
                                           "ucn_i_native_routed_session_drained"} or
-                               symbol.startswith(("ucn_i_native_route_control_", "ucn_i_native_dynamic_")))
+                               symbol.startswith(("ucn_i_native_route_control_", "ucn_i_native_dynamic_")) or
+                               (dynamic and symbol in NATIVE_MATCH_PRIVATE | ROUTED_REAUTH_PRIVATE |
+                                ROUTED_SILENT_PRIVATE))
                 elif is_v6_module:
                     allowed = symbol.startswith("ucn_v6_")
                 elif is_simplified_persistence:
@@ -211,7 +255,14 @@ def main() -> int:
                                 symbol.startswith("ucn_i_")))
                 else:
                     allowed = symbol.startswith("ucn_i_")
-                if not allowed or (is_simplified_kernel and symbol.startswith(NATIVE_PRIVATE_PREFIXES)):
+                if (not allowed or (is_simplified_kernel and symbol.startswith(NATIVE_PRIVATE_PREFIXES)) or
+                        (symbol.startswith((*NATIVE_MATCH_PREFIXES, "ucn_i_routed_reauth_")) and
+                         symbol not in ROUTED_REAUTH_CODEC and
+                         not (is_native_routed and dynamic)) or
+                        (symbol.startswith("ucn_i_native_routed_silent_") and
+                         not (is_native_routed and dynamic and symbol in ROUTED_SILENT_PRIVATE)) or
+                        (symbol in ROUTED_REAUTH_SECURITY and not (dynamic and archive.name in
+                         {"libucn_v6s_security_session.a", "ucn_v6s_security_session.lib"}))):
                     errors.append(
                         f"legacy symbol in {archive.name}: {symbol}")
         if tool_name.startswith("dumpbin"):
@@ -268,7 +319,8 @@ def main() -> int:
                     allowed = symbol.startswith("ucn_i_")
                 else:
                     allowed = symbol.startswith("ucn_i_")
-                if not allowed or (is_simplified_kernel and symbol.startswith(NATIVE_PRIVATE_PREFIXES)):
+                if (not allowed or (is_simplified_kernel and symbol.startswith(NATIVE_PRIVATE_PREFIXES)) or
+                        (symbol.startswith(NATIVE_MATCH_PREFIXES) and not (is_native_routed and dynamic))):
                     errors.append(
                         f"foreign UCN dependency in {archive.name}: {symbol}"
                     )

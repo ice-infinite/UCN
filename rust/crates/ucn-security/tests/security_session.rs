@@ -690,6 +690,429 @@ fn activate_candidate(
 }
 
 #[test]
+fn routed_origin_predecessor_requires_actual_candidate_not_equal_serial() {
+    let original = candidate(
+        SecurityLevel::Authenticated,
+        HopProfile::H0,
+        SuiteId::OriginHmacSha256_128,
+        [0x12; 16],
+        [0x73; 16],
+    );
+    let divergent = HandshakeCandidate {
+        origin_fingerprint: Fingerprint::new([0x87; 16]).unwrap(),
+        transcript_digest: [0x23; 32],
+        ..original
+    };
+    let (mut security, current, facts, _, matching_view, matching_body) =
+        activate_candidate(original, 0);
+    let (_, _, _, _, wrong_view, wrong_body) = activate_candidate(divergent, 0);
+    let base = |view, bytes: &[u8]| {
+        DurabilityBase::from_view(
+            11,
+            21,
+            view,
+            bytes,
+            500,
+            7,
+            &mut ucn_persistence::CodecWorkspace::new(),
+        )
+        .unwrap()
+    };
+    let correct = base(matching_view, &matching_body);
+    let wrong = base(wrong_view, &wrong_body);
+    assert_eq!(
+        wrong.previous_session().unwrap().session_generation,
+        correct.previous_session().unwrap().session_generation
+    );
+    assert_eq!(
+        security.check_origin_reauth_predecessor(current, facts, &wrong, false),
+        Err(Error::Security)
+    );
+    assert_eq!(
+        security.check_origin_reauth_predecessor(current, facts, &correct, false),
+        Ok(())
+    );
+    security.fence(current).unwrap();
+    let expired = CurrentFacts {
+        now_us: original.expires_at_us,
+        ..facts
+    };
+    assert_eq!(
+        security.check_origin_reauth_predecessor(current, expired, &correct, false),
+        Err(Error::Security)
+    );
+    assert_eq!(
+        security.check_origin_reauth_predecessor(current, expired, &correct, true),
+        Ok(())
+    );
+    assert_eq!(
+        security.check_origin_reauth_predecessor(current, expired, &wrong, true),
+        Err(Error::Security)
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // Actual predecessor and canonical successor fixtures for one matrix.
+fn cold_origin_history_requires_exact_foundation_tuple_and_both_original_proofs() {
+    use ucn_security::{
+        OriginColdEvidence, OriginColdEvidenceBinding, OriginReauthRecord, OriginReauthSessionPlan,
+        PeerReauthProvider,
+    };
+    struct SignedPair<'a> {
+        expected: &'a [([u8; 16], [u8; 165], [u8; 16]); 2],
+        checked: usize,
+    }
+    impl PeerReauthProvider for SignedPair<'_> {
+        fn sign_reauth(&mut self, _: [u8; 16], _: &[u8], _: &mut [u8]) -> Result<usize> {
+            panic!("cold evidence must not manufacture old signatures")
+        }
+        fn verify_reauth(&mut self, p: [u8; 16], m: &[u8], s: &[u8]) -> Result<()> {
+            let (principal, message, proof) = &self.expected[self.checked];
+            self.checked += 1;
+            if p == *principal && m == message && s == proof {
+                Ok(())
+            } else {
+                Err(Error::Security)
+            }
+        }
+    }
+    let previous = candidate(
+        SecurityLevel::Authenticated,
+        HopProfile::H0,
+        SuiteId::OriginHmacSha256_128,
+        [0x12; 16],
+        [0x73; 16],
+    );
+    let (mut owner, old_handle, facts, mut crypto, view, old_body) =
+        activate_candidate(previous, 0);
+    owner.fence(old_handle).unwrap();
+    owner.retire_fenced(old_handle).unwrap();
+    let v1 = OriginReauthRecord {
+        stage: 2,
+        width: AddressWidth::A1,
+        realm: owner.realm(),
+        service: ServiceId::new(0x43).unwrap(),
+        origin_suite: previous.origin_tx.suite as u8,
+        origin_keys: [
+            previous.origin_tx.key_id.get(),
+            previous.origin_rx.key_id.get(),
+        ],
+        initiator: previous.local,
+        responder: previous.peer,
+        previous_session: 1,
+        previous_origin_key_generation: 1,
+        previous_transcript_digest: previous.transcript_digest,
+        next_session: 2,
+        next_origin_key_generation: 2,
+        transaction: 55,
+        initiator_nonce: 222,
+        responder_nonce: 333,
+        session_max_duration_us: 1000,
+    };
+    let plan = OriginReauthSessionPlan {
+        record: v1,
+        initiator: true,
+        started_us: 10,
+        parent_deadline_us: 9000,
+    };
+    let mut digest = ucn_digest::DigestWorkspace::new();
+    let high = plan.candidate(previous, &mut digest).unwrap();
+    crypto.expected_candidate = high;
+    let base = |v, b: &[u8]| {
+        DurabilityBase::from_view(
+            11,
+            21,
+            v,
+            b,
+            900,
+            7,
+            &mut ucn_persistence::CodecWorkspace::new(),
+        )
+        .unwrap()
+    };
+    let (future, proposed) = owner
+        .prepare_static_session(
+            &mut crypto,
+            high,
+            HandshakeProof { bytes: b"proof" },
+            base(view, &old_body),
+            facts,
+        )
+        .unwrap();
+    owner.fence(future).unwrap();
+    owner.retire_fenced(future).unwrap();
+    let body = proposed.persistence_request().canonical_body.to_vec();
+    let published = DomainView {
+        record_generation: 2,
+        foundation_transaction_id: 2,
+        body_digest: proposed.published_body_digest(),
+        ..view
+    };
+    let newest = base(published, &body);
+    let bound = OriginColdEvidenceBinding {
+        session_domain_id: DOMAIN.id,
+        record_generation: 2,
+        foundation_transaction: 2,
+        session_body_digest: published.body_digest,
+        previous_body_digest: view.body_digest,
+        authority_principal: [0x24; 16],
+        authority_generation: 12,
+    };
+    let expect = core::array::from_fn(|i| {
+        let (stage, nonce, p, s) = if i == 0 {
+            (0, 0, v1.initiator, 0xba)
+        } else {
+            (1, v1.responder_nonce, v1.responder, 0x4a)
+        };
+        let mut message = [0; 165];
+        OriginReauthRecord {
+            stage,
+            responder_nonce: nonce,
+            ..v1
+        }
+        .signing_message(&mut message)
+        .unwrap();
+        (p.principal, message, [s; 16])
+    });
+    let mut signer = SignedPair {
+        expected: &expect,
+        checked: 0,
+    };
+    for wrong in [
+        OriginColdEvidenceBinding {
+            session_domain_id: DOMAIN.id + 1,
+            ..bound
+        },
+        OriginColdEvidenceBinding {
+            record_generation: 3,
+            ..bound
+        },
+        OriginColdEvidenceBinding {
+            foundation_transaction: 3,
+            ..bound
+        },
+        OriginColdEvidenceBinding {
+            session_body_digest: [0x01; 16],
+            ..bound
+        },
+    ] {
+        let evidence = OriginColdEvidence::prepared(wrong, v1, &expect[0].2, &expect[1].2).unwrap();
+        assert!(matches!(
+            owner.verify_cold_origin_history(&mut signer, &evidence, &newest, &mut digest),
+            Err(Error::Security)
+        ));
+        assert_eq!(signer.checked, 0);
+    }
+    let evidence = OriginColdEvidence::prepared(bound, v1, &expect[0].2, &[0x99; 16]).unwrap();
+    assert!(matches!(
+        owner.verify_cold_origin_history(&mut signer, &evidence, &newest, &mut digest),
+        Err(Error::Security)
+    ));
+    assert_eq!(signer.checked, 2);
+    signer.checked = 0;
+    let evidence = OriginColdEvidence::prepared(bound, v1, &expect[0].2, &expect[1].2).unwrap();
+    assert_eq!(
+        owner.verify_cold_origin_history(&mut signer, &evidence, &newest, &mut digest),
+        Ok((v1, high))
+    );
+    assert_eq!(signer.checked, 2);
+    assert!(
+        owner.peer_is_fenced(high.local, high.peer),
+        "history is not an activated session"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // Independent real readback, complete retained transcript and rejection matrix.
+fn routed_recovery_rejects_missing_commit_and_bad_certified_history_before_publication() {
+    use ucn_security::{
+        OriginReauthRecord, OriginReauthRecoveryEvidence, OriginReauthRecoveryPlan,
+        OriginReauthRecoveryRecord, OriginReauthSessionPlan, PeerReauthProvider,
+    };
+    struct RejectHistory(usize);
+    impl PeerReauthProvider for RejectHistory {
+        fn sign_reauth(&mut self, _: [u8; 16], _: &[u8], _: &mut [u8]) -> Result<usize> {
+            panic!("Security may verify but never manufacture retained history")
+        }
+        fn verify_reauth(&mut self, _: [u8; 16], message: &[u8], _: &[u8]) -> Result<()> {
+            self.0 += 1;
+            assert!(message.starts_with(b"UCN6-ORIGIN-REAUTH-V1"));
+            Err(Error::Security)
+        }
+    }
+    let original = candidate(
+        SecurityLevel::Authenticated,
+        HopProfile::H0,
+        SuiteId::OriginHmacSha256_128,
+        [0x12; 16],
+        [0x73; 16],
+    );
+    let (mut security, handle, facts, mut crypto, view, body) = activate_candidate(original, 0);
+    security.fence(handle).unwrap();
+    let durable_at = |end, continuation| {
+        DurabilityBase::from_view(
+            11,
+            21,
+            view,
+            &body,
+            end,
+            continuation,
+            &mut ucn_persistence::CodecWorkspace::new(),
+        )
+        .unwrap()
+    };
+    let previous_base = durable_at(400, 1);
+    let current_base = durable_at(810, 2);
+    let facts = CurrentFacts {
+        now_us: 500,
+        ..facts
+    };
+    let mut digest = ucn_digest::DigestWorkspace::new();
+    let record = OriginReauthRecord {
+        stage: 2,
+        width: AddressWidth::A1,
+        origin_suite: 1,
+        realm: security.realm(),
+        service: ServiceId::new(0x43).unwrap(),
+        origin_keys: [
+            original.origin_rx.key_id.get(),
+            original.origin_tx.key_id.get(),
+        ],
+        initiator: original.peer,
+        responder: original.local,
+        previous_session: 1,
+        previous_origin_key_generation: 1,
+        previous_transcript_digest: original.transcript_digest,
+        next_session: 2,
+        next_origin_key_generation: 2,
+        transaction: 33,
+        initiator_nonce: 12,
+        responder_nonce: 13,
+        session_max_duration_us: 2000,
+    };
+    let flight = OriginReauthSessionPlan {
+        record,
+        initiator: false,
+        started_us: 70,
+        parent_deadline_us: 10_000,
+    };
+    let evidence = OriginReauthRecoveryEvidence {
+        previous_flight: flight,
+        original_base: &previous_base,
+        hello_challenge: HandshakeProof { bytes: &[0xAB; 32] },
+        committed: None,
+    };
+    let projected = security
+        .check_origin_reauth_recovery_history(
+            handle,
+            facts,
+            &current_base,
+            evidence,
+            true,
+            &mut digest,
+        )
+        .unwrap();
+    assert_eq!(projected.session_generation.get(), 2);
+    let no_commit = OriginReauthRecoveryEvidence {
+        previous_flight: OriginReauthSessionPlan {
+            initiator: true,
+            record: OriginReauthRecord {
+                initiator: record.responder,
+                responder: record.initiator,
+                origin_keys: [record.origin_keys[1], record.origin_keys[0]],
+                ..record
+            },
+            ..flight
+        },
+        ..evidence
+    };
+    assert_eq!(
+        security.check_origin_reauth_recovery_history(
+            handle,
+            facts,
+            &current_base,
+            no_commit,
+            true,
+            &mut digest
+        ),
+        Err(Error::Security)
+    );
+    let recovery = OriginReauthRecoveryPlan {
+        record: OriginReauthRecoveryRecord {
+            record: OriginReauthRecord {
+                previous_session: 2,
+                previous_origin_key_generation: 2,
+                previous_transcript_digest: projected.transcript_digest,
+                next_session: 3,
+                next_origin_key_generation: 3,
+                transaction: 34,
+                initiator_nonce: 14,
+                responder_nonce: 15,
+                ..record
+            },
+            responder_session: 1,
+            responder_origin_key_generation: 1,
+            responder_transcript_digest: original.transcript_digest,
+        },
+        initiator: false,
+        started_us: 480,
+        parent_deadline_us: flight.parent_deadline_us,
+    };
+    let proof = HandshakeProof { bytes: &[0xCD; 32] };
+    let mut signer = RejectHistory(0);
+    let fork = OriginReauthRecoveryPlan {
+        record: OriginReauthRecoveryRecord {
+            record: OriginReauthRecord {
+                previous_transcript_digest: [0x44; 32],
+                ..recovery.record.record
+            },
+            ..recovery.record
+        },
+        ..recovery
+    };
+    assert!(matches!(
+        security.prepare_origin_reauth_recovery_session(
+            &mut crypto,
+            &mut signer,
+            fork,
+            handle,
+            proof,
+            current_base,
+            facts,
+            evidence,
+            &mut digest
+        ),
+        Err(Error::Security)
+    ));
+    assert_eq!(
+        signer.0, 0,
+        "wrong certified history must be rejected before callbacks"
+    );
+    assert!(matches!(
+        security.prepare_origin_reauth_recovery_session(
+            &mut crypto,
+            &mut signer,
+            recovery,
+            handle,
+            proof,
+            current_base,
+            facts,
+            evidence,
+            &mut digest
+        ),
+        Err(Error::Security)
+    ));
+    assert_eq!(
+        signer.0, 1,
+        "plausible numbers still require V1 identity proof"
+    );
+    assert_eq!(
+        security.check_origin_reauth_predecessor(handle, facts, &current_base, true),
+        Ok(())
+    );
+}
+
+#[test]
 fn explicit_pending_session_acl_replaces_default_instead_of_union() {
     let candidate = candidate(
         SecurityLevel::Authenticated,

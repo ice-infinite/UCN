@@ -9,7 +9,12 @@ use ucn_native::{
     SampleHandler, SecurityMinimum, Source,
 };
 use ucn_routing::RouteConfig;
-use ucn_runtime::RoutedLinkReopen;
+use ucn_runtime::{RoutedLinkReopen, TypeDescriptor, TypeMatchConfig, TypeMatchStorage};
+
+// Frozen outputs of the .msg generator, not a recomputation by either runtime.
+const MSG_UNSIGNED: &str = "687b3f090ca4430afc8ca5007d06b34b39759087bf5ab2738a267b6fabe959f0";
+const MSG_SIGNED: &str = "54b3357999e3369b381b1abfd75fcb47978a562f9c10c4d7aba7be74bf1321ab";
+const MSG_SCHEMA_ID: u32 = 0x5445_4d50;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Case {
@@ -24,6 +29,10 @@ pub(super) enum Case {
     FreshRust,
     ReopenC,
     ReopenRust,
+    Typed,
+    TypedMismatch,
+    TypedOneWay,
+    TypedSmall,
 }
 impl Case {
     pub(super) const fn multi(self) -> bool {
@@ -41,7 +50,22 @@ impl Case {
             Self::FreshRust => "mixed-native-multi-fresh-accepted",
             Self::ReopenC => "mixed-native-multi-reopen-denied",
             Self::ReopenRust => "mixed-native-multi-reopen-accepted",
+            Self::Typed | Self::TypedMismatch => "mixed-native-msg",
+            Self::TypedOneWay => "mixed-native-msg-one-way",
+            Self::TypedSmall => "mixed-native-msg-t32",
         }
+    }
+    const fn typed(self) -> bool {
+        matches!(
+            self,
+            Self::Typed | Self::TypedMismatch | Self::TypedOneWay | Self::TypedSmall
+        )
+    }
+    pub(super) const fn one_way(self) -> bool {
+        matches!(self, Self::TypedOneWay)
+    }
+    pub(super) const fn small_class(self) -> bool {
+        matches!(self, Self::TypedSmall)
     }
     const fn deny_c(self) -> bool {
         matches!(
@@ -257,6 +281,114 @@ fn tick(c: &mut CPeer, now: u64, outgoing: Option<&[u8]>, case: Case) -> CableRo
 fn is_data(frame: &[u8]) -> bool {
     frame.first() == Some(&0x61)
 }
+fn is_type_control(frame: &[u8], case: Case) -> bool {
+    case.typed() && is_data(frame) && frame.get(7..9) == Some(&[0, 2])
+}
+
+fn type_control_kind(frame: &[u8], generation: u32) -> u8 {
+    assert_eq!(
+        frame.len(),
+        101,
+        "only the private control frame has 56 B body"
+    );
+    assert_eq!(frame[1] >> 6, 2, "match control must be Q2");
+    assert_eq!(frame[13], 1);
+    assert_eq!(&frame[15..17], &[0, 1], "protected business Service");
+    assert_eq!(&frame[17..21], &MSG_SCHEMA_ID.to_be_bytes());
+    assert_eq!(&frame[21..25], &[0, 1, 0, 4], "Revision 1 and 4 B body");
+    assert_eq!(&frame[25..29], &generation.to_be_bytes());
+    frame[14]
+}
+fn type_test_packet(c: &mut CPeer, command: char, now: u64) -> Vec<u8> {
+    writeln!(c.input, "{command} {now}").unwrap();
+    c.input.flush().unwrap();
+    let line = c.line();
+    decode_carrier_hex(line.strip_prefix("TESTPACKET ").unwrap().trim())
+}
+
+/// The cable delays/drops authenticated frames only; it supplies no type facts.
+fn exchange_type_control(
+    c: &mut CPeer,
+    now: &mut u64,
+    case: Case,
+    generation: u32,
+    drop_first: bool,
+    outbox: &RefCell<VecDeque<Vec<u8>>>,
+    mut rust_tick: impl FnMut(u64, &[u8]),
+) -> [Vec<u8>; 2] {
+    let mut held: [Vec<u8>; 2] = [Vec::new(), Vec::new()];
+    let mut receipts = [0, 0];
+    let want = if case == Case::TypedMismatch { 3 } else { 2 };
+    let expected = if case.one_way() { [want, 0] } else { [want; 2] };
+    for _ in 0..900 {
+        *now += 10;
+        let outgoing = outbox.borrow_mut().pop_front();
+        let mut to_c = outgoing.as_deref();
+        if let Some(f) = to_c.filter(|f| is_data(f)) {
+            assert!(is_type_control(f, case), "pre-match business escaped Rust");
+            let kind = type_control_kind(f, generation);
+            if kind == 1 {
+                assert_eq!(
+                    &f[37..69],
+                    &unhex(if case == Case::TypedMismatch {
+                        MSG_SIGNED
+                    } else {
+                        MSG_UNSIGNED
+                    })
+                );
+            }
+            if kind == 2 && drop_first && held[0].is_empty() {
+                held[0] = f.to_vec();
+                to_c = None;
+            } else if kind != 1 {
+                assert_eq!(kind, want);
+                if !held[0].is_empty() {
+                    assert_ne!(
+                        &f[9..13],
+                        &held[0][9..13],
+                        "retry needs fresh Origin Sequence"
+                    );
+                    assert_eq!(&f[13..69], &held[0][13..69], "retry body changed");
+                }
+                receipts[0] = kind;
+            }
+        }
+        let row = tick(c, *now, to_c, case);
+        assert_eq!((row.generations, row.fence), ([generation; 2], 0));
+        assert!(row.delivered.iter().all(Vec::is_empty));
+        let mut to_rust = row.frame.as_slice();
+        if is_data(to_rust) {
+            assert!(
+                is_type_control(to_rust, case),
+                "pre-match business escaped C"
+            );
+            let kind = type_control_kind(to_rust, generation);
+            if kind == 1 {
+                assert_eq!(&to_rust[37..69], &unhex(MSG_UNSIGNED));
+            }
+            if kind == 2 && drop_first && held[1].is_empty() {
+                held[1].clone_from(&row.frame);
+                to_rust = &[];
+            } else if kind != 1 {
+                assert_eq!(kind, want);
+                if !held[1].is_empty() {
+                    assert_ne!(
+                        &to_rust[9..13],
+                        &held[1][9..13],
+                        "retry needs fresh Origin Sequence"
+                    );
+                    assert_eq!(&to_rust[13..69], &held[1][13..69], "retry body changed");
+                }
+                receipts[1] = kind;
+            }
+        }
+        rust_tick(*now, to_rust);
+        if receipts == expected && outbox.borrow().is_empty() {
+            return held;
+        }
+    }
+    panic!("private C↔Rust control did not settle: {receipts:?}, expected {want}");
+}
 fn data_service_index(frame: &[u8]) -> Option<usize> {
     if !is_data(frame) {
         return None;
@@ -266,6 +398,13 @@ fn data_service_index(frame: &[u8]) -> Option<usize> {
         [0, 1] => Some(0),
         [0, 2] => Some(1),
         bytes => panic!("unexpected Native data service {bytes:?}"),
+    }
+}
+fn business_index(frame: &[u8], case: Case) -> Option<usize> {
+    if is_type_control(frame, case) {
+        None
+    } else {
+        data_service_index(frame)
     }
 }
 fn is_ack_end(frame: &[u8]) -> bool {
@@ -302,7 +441,8 @@ pub(super) fn exercise(
     let adapter = Box::leak(Box::new(adapter));
     let security = Box::leak(Box::new(security));
     let caps = Box::leak(Box::new(caps));
-    let service_count = if case.multi() { 2 } else { 1 };
+    let endpoint_count = if case.multi() { 2 } else { 1 };
+    let service_count = if case.typed() { 1 } else { endpoint_count };
     let mut routed = RoutedNode::<1, 12, 6, 2, 2, FRAME, 2, 4, 8, 2>::new(
         RouteRuntimeConfig {
             owner: 81,
@@ -340,7 +480,7 @@ pub(super) fn exercise(
             peer, parents, identity, security, caps, cap, adapter, 1, 77, now,
         )
         .unwrap();
-    let endpoints: Vec<_> = (1..=service_count)
+    let endpoints: Vec<_> = (1..=endpoint_count)
         .map(|number| RoutedNativeEndpoint {
             endpoint: routed
                 .register_endpoint(
@@ -351,7 +491,7 @@ pub(super) fn exercise(
                     DatagramEndpointPolicy {
                         service: ServiceId::new(u16::try_from(number).unwrap()).unwrap(),
                         traffic_ceiling: TrafficClass::Q1,
-                        max_payload_bytes: 4,
+                        max_payload_bytes: if case.typed() && number == 2 { 56 } else { 4 },
                     },
                     identity,
                     security,
@@ -381,11 +521,46 @@ pub(super) fn exercise(
     .unwrap()
     .with_native_retry(Box::leak(Box::new(NativeRetryStorage::new())))
     .unwrap();
+    let backend = if case.typed() {
+        let fingerprint = unhex(if case == Case::TypedMismatch {
+            MSG_SIGNED
+        } else {
+            MSG_UNSIGNED
+        })
+        .try_into()
+        .unwrap();
+        let typed = backend.with_type_match(Box::leak(Box::new([TypeMatchStorage::new(
+            TypeMatchConfig {
+                data: endpoints[0].endpoint,
+                control: endpoints[1].endpoint,
+                descriptor: TypeDescriptor {
+                    schema_id: MSG_SCHEMA_ID,
+                    revision: 1,
+                    payload_bytes: 4,
+                    fingerprint,
+                },
+                transmit: !case.one_way(),
+                receive: true,
+                transaction_id: 1,
+                attempts: 32,
+                retry_us: 300,
+                timeout_us: 15000,
+            },
+        )])));
+        if case.small_class() {
+            assert!(matches!(typed, Err(Error::Policy)));
+            command(c, 'H', now, "M6_TOO_SMALL");
+            return;
+        }
+        typed.unwrap()
+    } else {
+        backend
+    };
     let inbox = Box::leak(Box::new(Inbox::<4>::new()));
     let mut channel = Channel {
         id: 1,
         service,
-        schema_id: 1,
+        schema_id: if case.typed() { MSG_SCHEMA_ID } else { 1 },
         schema_revision: 1,
         payload_bytes: 4,
         traffic_class: TrafficClass::Q1,
@@ -409,6 +584,10 @@ pub(super) fn exercise(
         address: peer.facts.peer.address,
         binding: peer.facts.peer.generation,
     });
+    if case.one_way() {
+        channel.targets[0] = None;
+        channel.sources[1] = None;
+    }
     let mut second = channel;
     second.id = 2;
     second.service = ServiceId::new(2).unwrap();
@@ -440,6 +619,67 @@ pub(super) fn exercise(
         .collect();
     root.start(now).unwrap();
     command(c, 'H', now, "NATIVE");
+    let temperature = [0x09, 0xe6, 0x01, 0xa5];
+    let early = [0x09, 0xe8, 0x02, 0xa5];
+    let late_control = if case.typed() {
+        if !case.one_way() {
+            assert_eq!(inbox.publish(publishers[0], &early), Err(Error::Access));
+        }
+        command(c, 'M', now, "UNMATCHED");
+        let held = exchange_type_control(
+            c,
+            &mut now,
+            case,
+            1,
+            case == Case::Typed,
+            outbox,
+            |t, incoming| {
+                if !incoming.is_empty() {
+                    publish(ingress, live_link.get(), incoming, t, 77);
+                }
+                root.step(t, 16).unwrap();
+                root.dispatch(t, 8).unwrap();
+                assert!(delivery[0].1.borrow().is_empty());
+            },
+        );
+        if case.one_way() {
+            command(c, 'P', now, "PUBLISHED");
+            for _ in 0..100 {
+                now += 10;
+                let row = tick(c, now, None, case);
+                assert!(row.delivered.iter().all(Vec::is_empty));
+                if !row.frame.is_empty() {
+                    publish(ingress, live_link.get(), &row.frame, now, 77);
+                }
+                root.step(now, 16).unwrap();
+                root.dispatch(now, 8).unwrap();
+                if let Some(sample) = delivery[0].1.borrow().first() {
+                    assert_eq!(&sample.payload[..4], &temperature);
+                    return;
+                }
+            }
+            panic!("the explicitly allowed C → Rust business direction did not deliver");
+        }
+        if case == Case::TypedMismatch {
+            command(c, 'M', now, "UNMATCHED");
+            assert_eq!(inbox.publish(publishers[0], &early), Err(Error::Access));
+            // The real current Security context can authenticate this frame,
+            // but it cannot confer a type match on its 4-byte payload.
+            let raw = type_test_packet(c, 'Y', now);
+            assert_eq!(data_service_index(&raw), Some(0));
+            assert_eq!(&raw[13..17], &temperature);
+            now += 10;
+            publish(ingress, live_link.get(), &raw, now, 77);
+            root.step(now, 16).unwrap();
+            root.dispatch(now, 8).unwrap();
+            assert!(delivery[0].1.borrow().is_empty());
+            return;
+        }
+        assert!(held.iter().all(|f| f.len() == 101));
+        held
+    } else {
+        [Vec::new(), Vec::new()]
+    };
     let exchange = |c: &mut CPeer,
                     root: &mut NativeRoot<4, _>,
                     now: &mut u64,
@@ -457,7 +697,7 @@ pub(super) fn exercise(
             *now += 10;
             let outgoing = outbox.borrow_mut().pop_front();
             if let Some(f) = outgoing.as_deref() {
-                if let Some(i) = data_service_index(f) {
+                if let Some(i) = business_index(f, case) {
                     old[0][i] = f.to_vec();
                 }
             }
@@ -472,7 +712,7 @@ pub(super) fn exercise(
                 }
             }
             if !row.frame.is_empty() {
-                if let Some(i) = data_service_index(&row.frame) {
+                if let Some(i) = business_index(&row.frame, case) {
                     old[1][i].clone_from(&row.frame);
                 }
                 publish(ingress, live_link.get(), &row.frame, *now, 77);
@@ -489,7 +729,16 @@ pub(super) fn exercise(
                 for i in 0..service_count {
                     assert_eq!(delivery[i].1.borrow().len(), before[i] + 1);
                     let s = *delivery[i].1.borrow().last().unwrap();
-                    assert_eq!(&s.payload[..4], if i == 0 { b"c->r" } else { b"c=>r" });
+                    assert_eq!(
+                        &s.payload[..4],
+                        if case.typed() {
+                            &temperature
+                        } else if i == 0 {
+                            b"c->r"
+                        } else {
+                            b"c=>r"
+                        }
+                    );
                 }
                 for direction in &old {
                     let mut seqs = direction[..service_count]
@@ -497,14 +746,18 @@ pub(super) fn exercise(
                         .map(|f| u32::from_be_bytes(f[9..13].try_into().unwrap()))
                         .collect::<Vec<_>>();
                     seqs.sort_unstable();
-                    assert_eq!(
-                        seqs,
-                        if service_count == 1 {
-                            vec![1]
-                        } else {
-                            vec![1, 2]
-                        }
-                    );
+                    if case.typed() {
+                        assert!(seqs[0] > 1, "data shares real Origin counter with control");
+                    } else {
+                        assert_eq!(
+                            seqs,
+                            if service_count == 1 {
+                                vec![1]
+                            } else {
+                                vec![1, 2]
+                            }
+                        );
+                    }
                 }
                 return old;
             }
@@ -515,7 +768,13 @@ pub(super) fn exercise(
             old.map(|wire| wire.map(|f| f.len()))
         );
     };
-    let delivered_old = exchange(c, &mut root, &mut now, [b"pre1", b"pre2"], 1);
+    let delivered_old = exchange(
+        c,
+        &mut root,
+        &mut now,
+        [if case.typed() { &early } else { b"pre1" }, b"pre2"],
+        1,
+    );
     // Capture real successors to the first old business frames without delivering them.
     // A plain duplicate-replay rejection cannot satisfy the post-cutover assertion.
     command(c, 'P', now, "PUBLISHED");
@@ -528,14 +787,14 @@ pub(super) fn exercise(
         let outgoing = outbox.borrow_mut().pop_front();
         let mut to_c = outgoing.as_deref();
         if let Some(f) = to_c {
-            if let Some(i) = data_service_index(f) {
+            if let Some(i) = business_index(f, case) {
                 old[0][i] = f.to_vec();
                 to_c = None;
             }
         }
         let row = tick(c, now, to_c, case);
         assert!(row.delivered.iter().all(Vec::is_empty) && row.generation == 1);
-        if let Some(i) = data_service_index(&row.frame) {
+        if let Some(i) = business_index(&row.frame, case) {
             old[1][i] = row.frame;
         } else if !row.frame.is_empty() {
             publish(ingress, live_link.get(), &row.frame, now, 77);
@@ -1029,7 +1288,7 @@ pub(super) fn exercise(
             if cut && !dropped {
                 None
             } else {
-                outgoing.as_deref()
+                outgoing.as_deref().filter(|f| !is_type_control(f, case))
             },
             case,
         );
@@ -1057,7 +1316,8 @@ pub(super) fn exercise(
         {
             select_after_split = true;
         }
-        let incoming = (dropped || !cut) && !row.frame.is_empty();
+        let incoming =
+            (dropped || !cut) && !row.frame.is_empty() && !is_type_control(&row.frame, case);
         dropped |= cut;
         if outgoing.is_some() || !row.frame.is_empty() {
             timeline.push((
@@ -1380,6 +1640,9 @@ pub(super) fn exercise(
                 .is_err()
             );
         }
+    } else if case.typed() {
+        assert!(committed && previous_c_generation == 2);
+        assert_eq!(flash.slots[2].witness, 2);
     } else {
         assert!(
             committed && dropped && saw_split && repeated,
@@ -1400,13 +1663,67 @@ pub(super) fn exercise(
         root.dispatch(now, 8).unwrap();
         assert_eq!(handler.1.borrow().len(), 1);
     }
+    if case.typed() {
+        // These confirmations were withheld before their first delivery,
+        // not copies of confirmations already seen by the replay window.
+        command(c, 'M', now, "UNMATCHED");
+        assert_eq!(inbox.publish(publishers[0], &early), Err(Error::Access));
+        now += 10;
+        publish(ingress, live_link.get(), &late_control[1], now, 77);
+        let row = tick(c, now, Some(&late_control[0]), case);
+        assert_eq!(row.generations, [2, 2]);
+        assert!(row.delivered.iter().all(Vec::is_empty));
+        root.step(now, 16).unwrap();
+        root.dispatch(now, 8).unwrap();
+        assert_eq!(delivery[0].1.borrow().len(), 1);
+        command(c, 'M', now, "UNMATCHED");
+        assert_eq!(inbox.publish(publishers[0], &early), Err(Error::Access));
+        // C protects the *old logical confirmation body* anew using its
+        // current durable Session, so testing only the Hop/Origin tag is
+        // insufficient: the type matcher must reject the old generation.
+        let stale = type_test_packet(c, 'X', now);
+        assert_eq!(type_control_kind(&stale, 1), 2);
+        assert_eq!(&stale[13..69], &late_control[1][13..69]);
+        assert_ne!(stale, late_control[1]);
+        now += 10;
+        publish(ingress, live_link.get(), &stale, now, 77);
+        root.step(now, 16).unwrap();
+        root.dispatch(now, 8).unwrap();
+        assert_eq!(inbox.publish(publishers[0], &early), Err(Error::Access));
+        let _ = exchange_type_control(c, &mut now, case, 2, false, outbox, |t, wire| {
+            if !wire.is_empty() {
+                publish(ingress, live_link.get(), wire, t, 77);
+            }
+            root.step(t, 16).unwrap();
+            root.dispatch(t, 8).unwrap();
+            assert_eq!(delivery[0].1.borrow().len(), 1);
+        });
+    }
     exchange(
         c,
         &mut root,
         &mut now,
-        [b"new1", b"new2"],
+        [
+            if case.typed() {
+                &[0x09, 0xee, 0x02, 0xa5]
+            } else {
+                b"new1"
+            },
+            b"new2",
+        ],
         previous_c_generation,
     );
+    if case.typed() {
+        // Establishing a new match does not make predecessor business valid.
+        now += 10;
+        publish(ingress, live_link.get(), &old[1][0], now, 77);
+        let row = tick(c, now, Some(&old[0][0]), case);
+        assert_eq!(row.generations, [2, 2]);
+        assert!(row.delivered.iter().all(Vec::is_empty));
+        root.step(now, 16).unwrap();
+        root.dispatch(now, 8).unwrap();
+        assert_eq!(delivery[0].1.borrow().len(), 2);
+    }
     for h in subs {
         inbox.close_subscription(h).unwrap();
         assert!(inbox.subscription_quiescent(h).unwrap());
@@ -1420,6 +1737,39 @@ pub(super) fn exercise(
         root.step(now, 8).unwrap();
     }
     assert!(root.quiescent());
+}
+
+#[test]
+#[ignore = "requires the independent C dynamic Native Host executable"]
+fn mixed_msg_m6_current_match_and_original_handles_after_reauth() {
+    for c_device in [true, false] {
+        join_and_capability(c_device, 127, 160, Continuation::Native(Case::Typed));
+    }
+}
+
+#[test]
+#[ignore = "requires the independent C dynamic Native Host executable"]
+fn mixed_msg_m6_equal_size_different_fingerprint_stays_closed() {
+    for c_device in [true, false] {
+        join_and_capability(
+            c_device,
+            127,
+            160,
+            Continuation::Native(Case::TypedMismatch),
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires the independent C dynamic Native Host executable"]
+fn mixed_msg_m6_one_way_data_acl_still_matches() {
+    join_and_capability(true, 127, 160, Continuation::Native(Case::TypedOneWay));
+}
+
+#[test]
+#[ignore = "requires the independent C dynamic Native Host executable"]
+fn mixed_msg_m6_t32_despite_large_link_fails_closed() {
+    join_and_capability(true, 160, 160, Continuation::Native(Case::TypedSmall));
 }
 
 #[test]

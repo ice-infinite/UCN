@@ -204,12 +204,19 @@ class NativeCallStackTests(unittest.TestCase):
         mappings = [m for m in resolved['indirect'] if m['expression'] == 'call->verify_identity']
         self.assertEqual(len(mappings), 1)
         self.assertEqual(mappings[0].get('targets'), [
-            'src/runtime/ucn_native_reauth_durability.c:verify_with_budget'])
+            'src/runtime/ucn_native_reauth_durability.c:verify_with_budget',
+            'src/runtime/ucn_native_routed_reauth_durability.c:verify_recovery_with_budget'])
         self.assertNotIn('boundary', mappings[0])
         result = self.run_gate(assembly=True, wrapper=True)
         self.assertEqual(result.returncode, 0, result.stdout+result.stderr)
         self.assertIn('maximum=768', result.stdout)
         self.assert_rejected(self.run_gate(assembly=True, wrapper=True, target_size=513))
+
+    def test_dynamic_cannot_hide_the_recovery_verifier(self):
+        policy = json.loads(generator.POLICY.read_text(encoding='utf-8'))
+        policy['assemblies']['dynamic']['indirect'][0]['targets'].pop()
+        with self.assertRaisesRegex(ValueError, 'without replacement'):
+            generator.expected(policy)
 
 
 if __name__ == '__main__':

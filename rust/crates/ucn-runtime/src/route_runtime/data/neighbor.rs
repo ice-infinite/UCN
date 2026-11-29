@@ -22,6 +22,28 @@ pub(crate) struct NativeLineage<const E: usize> {
     pub endpoints: [Option<(DatagramEndpointHandle, ucn_types::ServiceId)>; E],
 }
 
+/// Proof of one actual cold H1/Capability installation on its current routed node.
+#[cfg(all(feature = "native-routed", feature = "peer-reauth"))]
+#[derive(Clone, Copy)]
+pub struct RoutedColdH1Permit {
+    pub(crate) handle: RoutePeerHandle,
+    pub(crate) current: JournalPeer,
+    pub(crate) parents: [BindingHandle; 2],
+}
+#[cfg(all(feature = "native-routed", feature = "peer-reauth"))]
+impl RoutedColdH1Permit {
+    /// Exact published route neighbour registration.
+    #[must_use]
+    pub const fn route_peer(self) -> RoutePeerHandle {
+        self.handle
+    }
+    /// Exact published Security and Link view, not an old history snapshot.
+    #[must_use]
+    pub const fn peer(self) -> JournalPeer {
+        self.current
+    }
+}
+
 struct NeighborRebind {
     handle: RoutePeerHandle,
     link: ucn_routing::LinkRef,
@@ -42,6 +64,55 @@ impl<
     const SS: usize,
 > RoutedNode<'_, P, C, Q, A, E, B, D, V, RR, SS>
 {
+    /// Publish the first cold-runtime neighbour from real Peer Reauth and authenticated
+    /// Capability. No old Session or cached profile is restored.
+    /// # Errors
+    /// Unconfirmed, stale, unretired, unknown or out-of-capacity input rejects publication.
+    #[cfg(all(feature = "native-routed", feature = "peer-reauth"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn adopt_cold_h1<
+        'gate,
+        const N: usize,
+        const S: usize,
+        const R: usize,
+        const K: usize,
+        const L: usize,
+        const T: usize,
+        const X: usize,
+    >(
+        &mut self,
+        leaf: &mut crate::PeerReauthRuntime<'_, 'gate, B>,
+        identity: &IdentityOwner<'_, N>,
+        security: &SecurityOwner<'gate, S, R>,
+        caps: &mut CapabilityOwner<K>,
+        adapter: &AdapterOwner<'_, L, T, X, B>,
+        cost: u32,
+        locator: u32,
+        now: u64,
+    ) -> Result<RoutedColdH1Permit> {
+        let parents = leaf.cold_parent_handles().ok_or(Error::State)?;
+        let (peer, source, reference, _) = leaf.ready_for_native(adapter, security, now)?;
+        if !leaf.matches_native_lane(peer.link, locator, parents) {
+            return Err(Error::Security);
+        }
+        let auth =
+            security.authenticated_peer_view(peer.session, peer.facts, peer.link.slot() + 1)?;
+        let staged = caps.stage_cached_initial_peer(source, auth, now)?;
+        if staged.reference() != reference {
+            return Err(Error::Security);
+        }
+        let handle = self.register_neighbor(
+            peer, parents, identity, security, source, reference, adapter, cost, locator, now,
+        )?;
+        staged.publish();
+        leaf.finish_native_handoff(None);
+        Ok(RoutedColdH1Permit {
+            handle,
+            current: peer,
+            parents,
+        })
+    }
+
     #[cfg(feature = "native-routed")]
     pub(crate) fn native_lineage(&self, old: RoutePeerHandle) -> Result<NativeLineage<E>> {
         if self.stopped || self.control.gate.is_active() {
@@ -247,6 +318,28 @@ impl<
         peer: Option<(super::LinkHandle, u32, Option<ucn_types::AddressWidth>)>,
     ) {
         self.reserved_rx_peer = peer;
+        self.reserved_restart_rx = None;
+    }
+
+    #[cfg(all(feature = "native-routed", feature = "peer-reauth"))]
+    pub(crate) fn reserve_restart_reauth_rx(
+        &mut self,
+        link: super::LinkHandle,
+        discriminator: u32,
+        width: ucn_types::AddressWidth,
+    ) {
+        self.reserved_restart_rx = Some((link, discriminator, width));
+        self.reserved_rx_peer = None;
+    }
+
+    #[cfg(all(feature = "native-routed", feature = "peer-reauth"))]
+    pub(crate) fn owns_restart_reauth_rx(
+        &self,
+        link: super::LinkHandle,
+        locator: u32,
+        width: ucn_types::AddressWidth,
+    ) -> bool {
+        self.reserved_restart_rx == Some((link, locator, width))
     }
     #[cfg(all(feature = "native-routed", feature = "peer-reauth"))]
     #[allow(clippy::too_many_arguments)]

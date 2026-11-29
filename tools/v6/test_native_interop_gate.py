@@ -2,7 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from run_native_interop_gate import check_build, check_result
+from run_native_interop_gate import EXPECTED_MESH, check_build, check_result
 
 
 class NativeInteropGateTests(unittest.TestCase):
@@ -25,11 +25,18 @@ class NativeInteropGateTests(unittest.TestCase):
 
     def test_success_exit_is_not_enough(self):
         for stdout in ('test result: ok. 0 passed; 0 failed; 0 ignored;',
-                       'test result: ok. 14 passed; 0 failed; 1 ignored;',
-                       'test result: ok. 14 passed; 1 failed; 0 ignored;'):
+                       'test result: ok. 14 passed; 0 failed; 0 ignored;',
+                       'test result: ok. 16 passed; 0 failed; 0 ignored;',
+                       'test result: ok. 18 passed; 0 failed; 1 ignored;',
+                       'test result: ok. 18 passed; 1 failed; 0 ignored;'):
             with self.assertRaises(ValueError):
                 check_result(stdout)
-        self.assertEqual(check_result('test result: ok. 14 passed; 0 failed; 0 ignored;'), 14)
+        self.assertEqual(check_result('test result: ok. 18 passed; 0 failed; 0 ignored;'), 18)
+        self.assertEqual(check_result(f'test result: ok. {EXPECTED_MESH} passed; 0 failed; 0 ignored;',
+                                      EXPECTED_MESH), EXPECTED_MESH)
+        with self.assertRaises(ValueError):
+            check_result(f'test result: ok. {EXPECTED_MESH - 1} passed; 0 failed; 1 ignored;',
+                         EXPECTED_MESH)
 
 
 if __name__ == '__main__':

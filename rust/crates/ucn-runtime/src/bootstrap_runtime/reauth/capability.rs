@@ -147,6 +147,9 @@ impl<'gate, const B: usize> PeerReauthRuntime<'_, 'gate, B> {
             return Err(Error::Malformed);
         }
         let op = u16::from_be_bytes([self.io.raw[n - 2], self.io.raw[n - 1]]);
+        if op == 0x1b {
+            return Err(Error::Replay);
+        }
         if matches!(op, 16 | 17 | 18 | 20) {
             if self.peer_ready {
                 return Err(Error::Replay);

@@ -41,6 +41,39 @@ static bool mixed_native_same_session(ucn_i_security_handle_t a, ucn_i_security_
         a.owner_instance == b.owner_instance && a.slot == b.slot && a.slot_generation == b.slot_generation;
 }
 
+/* Exercise the receiving type gate with a valid current O1/H1 envelope whose
+ * body this test deliberately supplies. Production sends have no such bypass. */
+static int mixed_msg_authenticated_test_packet(native_join_fixture_t *node,
+    ucn_i_native_routed_t *root, uint16_t endpoint, const uint8_t *payload, uint16_t length, uint64_t now)
+{
+    const ucn_i_native_endpoint_t *e = &root->endpoints[endpoint];
+    ucn_i_security_c1_origin_material_t material = {0};
+    ucn_i_security_access_request_t access = {0};
+    ucn_i_security_tx_handle_t tx;
+    ucn_i_adapter_tx_view_t view;
+    ucn_driver_token_t token;
+    uint8_t packet[UCN_ADAPTER_FRAME_BYTES];
+    size_t bytes;
+    REQUIRE(mixed_msg_m6 && node->captured_bytes == 0U && !root->endpoint_fenced[endpoint]);
+    access.session = e->session; access.service_id = e->service; access.direction = UCN_I_SECURITY_ACCESS_OUTBOUND;
+    memcpy(access.context_fingerprint, e->fingerprint, 16U);
+    material.session = e->session; material.facts = e->facts; material.facts.now_us = now;
+    material.source_address = e->facts.local.address; material.destination_address = e->facts.peer.address;
+    material.service_id = e->service; material.direction = access.direction; material.payload_bytes = length;
+    material.common_header[0] = 0x61U; material.common_header[1] = endpoint ? 0x80U : 0x40U;
+    material.common_header[2] = 0x41U;
+    REQUIRE(ucn_i_security_tx_reserve(&node->security, &access, &material.facts, &tx) == UCN_OK);
+    material.origin_sequence = tx.origin_sequence;
+    REQUIRE(ucn_i_security_c1_protect(&node->security, tx, &material, payload, &root->workspace,
+        packet, sizeof(packet), &bytes) == UCN_OK);
+    REQUIRE(bytes == (size_t)length + 45U);
+    REQUIRE(ucn_i_adapter_tx_reserve(&node->adapter, 0U, e->facts.link_generation, 0U, &token) == UCN_OK);
+    REQUIRE(ucn_i_adapter_tx_submit_ref(&node->adapter, &token, packet, bytes, &view) == UCN_OK);
+    REQUIRE(view.state == UCN_I_ADAPTER_TX_COMPLETED && view.terminal_result == UCN_OK);
+    REQUIRE(ucn_i_adapter_tx_retire(&node->adapter, &token) == UCN_OK);
+    return 0;
+}
+
 static int mixed_native_still_fenced(ucn_i_native_dynamic_t *coordinator,
     ucn_i_native_capability_t *first, ucn_i_security_handle_t previous)
 {
@@ -165,6 +198,7 @@ static int mixed_native_peer(bool c_device, native_join_fixture_t *node,
 {
     const unsigned side = c_device ? 0U : 1U;
     const uint8_t sample[4] = { 'c', '-', '>', 'r' };
+    const uint8_t temperature[4] = { 0x09U, 0xe6U, 0x01U, 0xa5U };
     const uint8_t second_sample[4] = { 'c', '=', '>', 'r' };
     mixed_native_delivery_t delivery = {0};
     ucn_i_native_reauth_t *reauth = c_device ? &reauth_device : &reauth_authority;
@@ -177,6 +211,7 @@ static int mixed_native_peer(bool c_device, native_join_fixture_t *node,
     ucn_i_security_handle_t generation_two = {0};
     ucn_i_native_capability_config_t config;
     uint8_t frame[UCN_ADAPTER_FRAME_BYTES];
+    uint8_t old_confirmation[56] = {0};
     /* Cable backlog only: the root drains its old token before the first
      * Reauth RX. Preserve actual ingress order/timestamps across those ticks. */
     struct { uint8_t frame[UCN_ADAPTER_FRAME_BYTES]; size_t size; uint64_t stamp; } inbox[UCN_ADAPTER_RX_SLOT_COUNT];
@@ -186,9 +221,11 @@ static int mixed_native_peer(bool c_device, native_join_fixture_t *node,
     bool fresh_restart = false, abandoning = false;
     uint32_t reopened_native_link = 0U;
     delivery.peer = &joined->candidate.peer;
-    delivery.services = mixed_multiple_services ? 2U : 1U;
+    delivery.services = mixed_multiple_services && !mixed_msg_m6 ? 2U : 1U;
     REQUIRE(ucn_i_native_capability_retire_one(first, now) == UCN_OK);
-    REQUIRE(assemble_dynamic_root_services(side, node, joined, first, now, mixed_native_receive, &delivery, delivery.services) == 0);
+    REQUIRE(assemble_dynamic_root_services(side, node, joined, first, now, mixed_native_receive, &delivery,
+        mixed_msg_m6 ? 2U : delivery.services) == 0);
+    if (mixed_msg_small) { puts("M6_TOO_SMALL"); fflush(stdout); return 0; }
     puts("NATIVE"); fflush(stdout);
     while (fgets(line, (int)sizeof(line), stdin)) {
         uint64_t previous = now;
@@ -196,7 +233,8 @@ static int mixed_native_peer(bool c_device, native_join_fixture_t *node,
         uint16_t delivered;
         ucn_result_t commit_result = UCN_OK;
         bool quiet;
-        if (line[0] == 'B' || line[0] == 'P' || line[0] == 'D' || line[0] == 'F' || line[0] == 'G') {
+        if (line[0] == 'B' || line[0] == 'P' || line[0] == 'D' || line[0] == 'F' || line[0] == 'G' ||
+            line[0] == 'M' || line[0] == 'X' || line[0] == 'Y') {
             char *cursor;
             REQUIRE(line[1] == ' ');
             now = (uint64_t)strtoull(line + 2U, &cursor, 10);
@@ -223,10 +261,30 @@ static int mixed_native_peer(bool c_device, native_join_fixture_t *node,
                 REQUIRE(ucn_i_native_route_control_discover(root, joined->candidate.peer.address,
                     49U, now + 10000U) == UCN_ERR_NO_SPACE);
                 puts("DISCOVERING");
+            } else if (line[0] == 'X' || line[0] == 'Y') {
+                bool stale = line[0] == 'X';
+                REQUIRE(mixed_msg_m6 && (!stale || (old_confirmation[0] == 1U &&
+                    root->endpoints[1].session.session_generation == 2U)));
+                REQUIRE(mixed_msg_authenticated_test_packet(node, root, stale ? 1U : 0U,
+                    stale ? old_confirmation : temperature,
+                    (uint16_t)(stale ? sizeof(old_confirmation) : sizeof(temperature)), now) == 0);
+                printf("TESTPACKET ");
+                REQUIRE(print_wire(node->captured, node->captured_bytes) == 0);
+                node->captured_bytes = 0U;
+                puts("");
+            } else if (line[0] == 'M') {
+                ucn_native_status_t before, after;
+                REQUIRE(mixed_msg_m6);
+                REQUIRE(ucn_native_status(application[side], &before) == UCN_OK);
+                REQUIRE(ucn_publish(application[side], publisher[side], temperature, sizeof(temperature)) == UCN_ERR_ACCESS);
+                REQUIRE(ucn_native_status(application[side], &after) == UCN_OK &&
+                    before.pending_commands == after.pending_commands && before.pending_events == after.pending_events &&
+                    before.accepted == after.accepted);
+                puts("UNMATCHED");
             } else if (line[0] == 'P') {
                 REQUIRE(!root->endpoint_fenced[0]);
-                REQUIRE(ucn_publish(application[side], publisher[side], sample, sizeof(sample)) == UCN_OK);
-                if (mixed_multiple_services) {
+                REQUIRE(ucn_publish(application[side], publisher[side], mixed_msg_m6 ? temperature : sample, sizeof(sample)) == UCN_OK);
+                if (mixed_multiple_services && !mixed_msg_m6) {
                     REQUIRE(!root->endpoint_fenced[1]);
                     REQUIRE(ucn_publish(application[side], publisher_second[side], second_sample, sizeof(second_sample)) == UCN_OK);
                 }
@@ -361,7 +419,7 @@ static int mixed_native_peer(bool c_device, native_join_fixture_t *node,
             commit_attempted = true;
         }
         REQUIRE(ucn_subscription_quiescent(application[side], subscription[side], &quiet) == UCN_OK && !quiet);
-        if (mixed_multiple_services)
+        if (mixed_multiple_services && !mixed_msg_m6)
             REQUIRE(ucn_subscription_quiescent(application[side], subscription_second[side], &quiet) == UCN_OK && !quiet);
         REQUIRE(ucn_native_dispatch(application[side], now, 4U, &delivered) == UCN_OK);
         if ((mixed_recover_second || (mixed_fresh && mixed_deny_second && !fresh_restart)) && commit_attempted && !repaired) {
@@ -378,6 +436,10 @@ static int mixed_native_peer(bool c_device, native_join_fixture_t *node,
             printf("NSTEP %" PRIu32 " %" PRIu32 " %u ", root->endpoint_generation[0], root->endpoint_generation[1],
                 (unsigned)(root->endpoint_fenced[0] | (root->endpoint_fenced[1] << 1U)));
         else printf("NSTEP %" PRIu32 " %u ", root->endpoint_generation[0], (unsigned)root->endpoint_fenced[0]);
+        if (mixed_msg_m6 && old_confirmation[0] == 0U && node->captured_bytes == 101U &&
+            node->captured[0] == 0x61U && node->captured[7] == 0U && node->captured[8] == 2U &&
+            node->captured[13] == 1U && node->captured[14] == 2U)
+            memcpy(old_confirmation, node->captured + 13U, sizeof(old_confirmation));
         print_hex(delivery.payload[0], delivery.bytes[0]); putchar(' ');
         if (mixed_multiple_services) { print_hex(delivery.payload[1], delivery.bytes[1]); putchar(' '); }
         REQUIRE(print_wire(node->captured, node->captured_bytes) == 0);

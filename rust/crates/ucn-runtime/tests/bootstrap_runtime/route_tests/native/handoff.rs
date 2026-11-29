@@ -685,6 +685,7 @@ fn exercise(drop_ack: bool, tail_end: TailEnd) {
                     armed: Cell::new(false),
                     token: Cell::new(None),
                     unknown_cancel: tail_end != TailEnd::Expire,
+                    hold_origin_control: false,
                 }));
                 let ((b, br, bo, _), bh, sub_b) =
                     native_root_with_reply_probe(b, false, 0, hold_reply.then_some(probe));

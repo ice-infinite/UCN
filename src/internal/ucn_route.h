@@ -420,6 +420,8 @@ ucn_result_t ucn_i_route_retire_peer_history(
     ucn_i_route_owner_t *owner,
     const ucn_i_route_link_ref_t *peer,
     uint16_t *retired_out);
+ucn_result_t ucn_i_route_retire_restart_history(ucn_i_route_owner_t *,const ucn_i_route_link_ref_t *,
+    uint32_t old_source_generation,uint16_t *);
 ucn_result_t ucn_i_route_on_rerr(ucn_i_route_owner_t *owner,
                                  const ucn_i_route_rerr_payload_t *payload,
                                  uint8_t *invalidated_out);

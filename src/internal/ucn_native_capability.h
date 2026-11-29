@@ -5,6 +5,8 @@
 #include "internal/ucn_native_join.h"
 #include "internal/ucn_native_routed.h"
 
+struct ucn_i_native_reauth;
+
 /* Private fixed-peer Coordinator: serialized, caller-owned, no heap. The caller
  * exclusively claims and retires Adapter RX; this leaf never takes ownership. */
 typedef struct ucn_i_native_capability_config {
@@ -12,6 +14,7 @@ typedef struct ucn_i_native_capability_config {
     ucn_i_security_owner_t *security;
     ucn_i_capability_owner_t *capability_owner;
     ucn_i_native_join_t *join_parents;
+    struct ucn_i_native_reauth *restart_parents;
     ucn_i_callback_gate_t *callback_gate;
     ucn_i_security_handle_t session;
     ucn_i_security_candidate_t candidate;
@@ -86,6 +89,8 @@ ucn_result_t ucn_i_native_capability_drive_one(ucn_i_native_capability_t *, uint
 ucn_result_t ucn_i_native_capability_retire_one(ucn_i_native_capability_t *, uint64_t now_us);
 ucn_result_t ucn_i_native_capability_selected(ucn_i_native_capability_t *, uint64_t now_us,
     ucn_i_capability_ref_t *, ucn_i_cached_capability_t *, ucn_i_profile_select_t *);
+ucn_result_t ucn_i_native_capability_validate_selected(ucn_i_native_capability_t *,uint64_t);
+bool ucn_i_native_capability_handoff_idle(const ucn_i_native_capability_t *);
 ucn_result_t ucn_i_native_capability_stop(ucn_i_native_capability_t *, uint64_t now_us);
 ucn_result_t ucn_i_native_capability_quiescent(ucn_i_native_capability_t *, bool *);
 

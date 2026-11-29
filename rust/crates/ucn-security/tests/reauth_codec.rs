@@ -193,3 +193,66 @@ fn asymmetric_history_cannot_hide_equal_generation_fork_or_regression() {
         );
     }
 }
+#[test]
+fn restart_wake_has_an_independent_record_and_two_exact_fragments() {
+    use ucn_security::{
+        PeerReauthFragment, PeerRestartWake, decode_peer_restart_wake_fragment,
+        encode_peer_restart_wake_fragment,
+    };
+    use ucn_types::{AddressWidth, BindingGeneration, Error, NodeAddress, RealmId};
+    let binding = |addr, generation, principal| ucn_security::Binding {
+        address: NodeAddress::new(addr, AddressWidth::A1).unwrap(),
+        generation: BindingGeneration::active(generation).unwrap(),
+        principal: [principal; 16],
+    };
+    let wake = PeerRestartWake {
+        realm: RealmId::new(0x0102_0304).unwrap(),
+        sender: binding(0x11, 2, 0x31),
+        receiver: binding(0x22, 3, 0x32),
+        link_id: 5,
+        link_generation: 6,
+        nonce: 0x0102_0304_0506_0708,
+    };
+    let mut body = [0xAA; 80];
+    wake.encode(AddressWidth::A1, &mut body).unwrap();
+    assert_eq!(
+        &body[..16],
+        &[1, 0, 0, 0, 1, 2, 3, 4, 0, 0, 0, 0x11, 0, 0, 0, 2]
+    );
+    assert_eq!(
+        &body[56..],
+        &[
+            0, 5, 0, 0, 0, 0, 0, 6, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0, 0, 0, 0, 0
+        ]
+    );
+    assert_eq!(PeerRestartWake::decode(AddressWidth::A1, &body), Ok(wake));
+    for index in [1, 58, 79] {
+        let mut invalid = body;
+        invalid[index] = 1;
+        assert_eq!(
+            PeerRestartWake::decode(AddressWidth::A1, &invalid),
+            Err(Error::Malformed)
+        );
+    }
+    for (index, data) in [(0, body.as_slice()), (1, &[0x27; 17][..])] {
+        let f = PeerReauthFragment {
+            stage: 4,
+            index,
+            total_bytes: 97,
+            transaction: wake.nonce,
+            data,
+        };
+        let mut out = [0xAA; 98];
+        let n = encode_peer_restart_wake_fragment(f, &mut out).unwrap();
+        assert_eq!(decode_peer_restart_wake_fragment(&out[..n]), Ok(f));
+        assert_eq!(
+            ucn_security::decode_peer_reauth_fragment(&out[..n]),
+            Err(Error::Malformed)
+        );
+        out[3] = 3;
+        assert_eq!(
+            decode_peer_restart_wake_fragment(&out[..n]),
+            Err(Error::Malformed)
+        );
+    }
+}

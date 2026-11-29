@@ -43,6 +43,15 @@ static int prepare_actual_join(void)
     return 0;
 }
 
+static int silent_peer_init_rejects_missing_resources(void)
+{
+    ucn_i_native_reauth_config_t config={0};
+    memset(&untouched_reauth,0,sizeof(untouched_reauth));
+    REQUIRE(ucn_i_native_reauth_init_silent(&untouched_reauth,&config,1500U)==UCN_ERR_ARGUMENT);
+    REQUIRE(!memcmp(&untouched_reauth,&zero_reauth,sizeof(zero_reauth)));
+    return 0;
+}
+
 #ifdef UCN_NATIVE_REAUTH_BASELINE_RED
 /* Existing JOIN cannot be reused as a successor engine; this baseline exposes
  * its actual irreversible handoff/reinit rejection rather than a synthetic
@@ -344,6 +353,7 @@ static int captured_local_history_cannot_follow_new_media(void)
 #ifndef NATIVE_REAUTH_FIXTURE_ONLY
 int main(void)
 {
+    REQUIRE(silent_peer_init_rejects_missing_resources()==0);
 #ifdef UCN_NATIVE_REAUTH_BASELINE_RED
     REQUIRE(reauth_prepare_pair()==0);
 #else

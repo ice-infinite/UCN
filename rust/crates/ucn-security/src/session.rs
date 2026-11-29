@@ -27,6 +27,16 @@ const SESSION_MAGIC: &[u8; 4] = b"UC6S";
 const CALLBACK_VERIFY_PROOF: u16 = 0x0501;
 pub(crate) const CALLBACK_CRYPTO: u16 = 0x0502;
 
+fn valid_acl_opcode(opcode: u16) -> bool {
+    // Routed Origin controls are canonical only inside the dedicated C1 parser.
+    // Accept an exact ACL for them without registering new C0 opcodes.
+    opcode == 0
+        || ProtocolOpcode::try_from(opcode).is_ok()
+        || opcode
+            .checked_sub(crate::ORIGIN_REAUTH_FIRST_OPCODE)
+            .is_some_and(|stage| stage <= 3)
+}
+
 /// 一个地址与不可复用 Binding Generation 的完整绑定。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Binding {
@@ -182,6 +192,16 @@ impl DurabilityBase {
     pub const fn previous_session(&self) -> Option<HandshakeCandidate> {
         self.prior_session
     }
+
+    /// Compare two actual Foundation readbacks, allowing only a new local deadline/continuation.
+    #[must_use]
+    pub fn same_durable_record(&self, other: &Self) -> bool {
+        Self {
+            absolute_deadline_us: other.absolute_deadline_us,
+            volatile_continuation: other.volatile_continuation,
+            ..*self
+        } == *other
+    }
     /// 从 Ready Domain view 构造下一提交基线。
     ///
     /// # Errors
@@ -318,6 +338,12 @@ pub struct SessionDurabilityRequirement {
 }
 
 impl SessionDurabilityRequirement {
+    /// Exact Foundation digest of the proposed complete Session body.
+    #[must_use]
+    pub const fn published_body_digest(&self) -> [u8; DIGEST_BYTES] {
+        self.expected_published_digest
+    }
+
     /// 转换成 Persistence Owner 的只读请求。
     #[must_use]
     pub fn persistence_request(&self) -> PersistenceRequest<'_> {
@@ -698,8 +724,7 @@ impl<'a, const SESSIONS: usize, const REPLAY_SLOTS: usize>
             || config.acl.iter().any(|rule| {
                 rule.peer_principal == [0; 16]
                     || rule.peer_binding_generation.is_unbound()
-                    || (rule.protocol_opcode != 0
-                        && ProtocolOpcode::try_from(rule.protocol_opcode).is_err())
+                    || !valid_acl_opcode(rule.protocol_opcode)
             })
         {
             return Err(Error::Config);
@@ -801,6 +826,407 @@ impl<'a, const SESSIONS: usize, const REPLAY_SLOTS: usize>
             result?;
         }
         self.prepare_session(crypto, c, proof, base, facts, true)
+    }
+
+    /// Verify both routed-Origin identity signatures and bind the exact locally durable
+    /// H0 predecessor. This never admits an independent Hop session.
+    /// # Errors
+    /// Wrong history/facts, unfenced predecessor, bad proofs or capacity rejects.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_origin_reauth_session(
+        &mut self,
+        crypto: &mut impl CryptoProvider,
+        signer: &mut impl crate::PeerReauthProvider,
+        plan: crate::OriginReauthSessionPlan,
+        proof: HandshakeProof<'_>,
+        base: DurabilityBase,
+        facts: CurrentFacts,
+        work: &mut ucn_digest::DigestWorkspace,
+    ) -> Result<(SessionHandle, SessionDurabilityRequirement)> {
+        let r = plan.record;
+        if r.realm != self.config.realm
+            || r.width != self.config.address_width
+            || plan.started_us > facts.now_us
+            || !(32..=128).contains(&proof.bytes.len())
+            || proof.bytes.len() % 2 != 0
+        {
+            return Err(Error::Security);
+        }
+        let c = plan.candidate(base.prior_session.ok_or(Error::Replay)?, work)?;
+        if !self.peer_is_fenced(c.local, c.peer) {
+            return Err(Error::State);
+        }
+        let n = proof.bytes.len() / 2;
+        let mut message = [0; crate::ORIGIN_REAUTH_SIGN_BYTES];
+        for (i, stage, principal) in [(0, 1, r.responder.principal), (1, 2, r.initiator.principal)]
+        {
+            crate::OriginReauthRecord { stage, ..r }.signing_message(&mut message)?;
+            let claim = self.next_claim(5)?;
+            let lease = self.config.provider_gate.try_enter(claim)?;
+            let verified =
+                signer.verify_reauth(principal, &message, &proof.bytes[i * n..(i + 1) * n]);
+            self.config.provider_gate.leave(lease)?;
+            verified?;
+        }
+        self.prepare_session(crypto, c, proof, base, facts, false)
+    }
+
+    /// Verify that the complete currently registered Origin candidate is the exact
+    /// record reloaded from Foundation, not simply the same Session generation.
+    /// # Errors
+    /// Wrong Owner, phase, time, Binding/Link/policy or durable record rejects.
+    pub fn check_origin_reauth_predecessor(
+        &self,
+        session: SessionHandle,
+        facts: CurrentFacts,
+        base: &DurabilityBase,
+        fenced: bool,
+    ) -> Result<()> {
+        let slot = self.slot(session)?;
+        let registered = slot.candidate.ok_or(Error::State)?;
+        if base.prior_realm != Some(self.config.realm)
+            || base.prior_width != Some(self.config.address_width)
+            || base.runtime_instance != self.config.runtime_instance
+            || base.caller_owner_instance != self.config.persistence_business_owner_instance
+            || !self.config.session_domains.iter().any(|rule| {
+                rule.domain == base.domain && rule.peer_principal == facts.peer.principal
+            })
+            || Some(registered) != base.prior_session
+            || registered.hop_profile != HopProfile::H0
+            || facts.local != registered.local
+            || facts.peer != registered.peer
+            || facts.link_generation != registered.link_generation
+            || facts.policy_generation != registered.policy_generation
+            || facts.now_us == 0
+            || (!fenced && facts.now_us >= registered.expires_at_us)
+            || slot.phase
+                != if fenced {
+                    SessionPhase::Fenced
+                } else {
+                    SessionPhase::Active
+                }
+        {
+            return Err(Error::Security);
+        }
+        Ok(())
+    }
+
+    /// Check that a same-Root routed split corresponds exactly to one witnessed V1 commit.
+    /// # Errors
+    /// A different predecessor, stale/foreign proof, or nonadjacent readback rejects.
+    pub fn check_origin_reauth_recovery_history(
+        &self,
+        predecessor: SessionHandle,
+        facts: CurrentFacts,
+        base: &DurabilityBase,
+        evidence: crate::OriginReauthRecoveryEvidence<'_>,
+        fenced: bool,
+        work: &mut ucn_digest::DigestWorkspace,
+    ) -> Result<HandshakeCandidate> {
+        self.check_origin_reauth_predecessor(predecessor, facts, evidence.original_base, fenced)?;
+        if evidence.previous_flight.record.realm != self.config.realm
+            || evidence.previous_flight.record.width != self.config.address_width
+            || evidence.original_base.absolute_deadline_us
+                >= evidence.previous_flight.parent_deadline_us
+        {
+            return Err(Error::Security);
+        }
+        let previous = evidence
+            .original_base
+            .previous_session()
+            .ok_or(Error::Replay)?;
+        let expected_high = evidence.previous_flight.candidate(previous, work)?;
+        if evidence.previous_flight.initiator != evidence.committed.is_some() {
+            return Err(Error::Security);
+        }
+        if let Some(proof) = evidence.committed {
+            if !fenced
+                || base.prior_realm != Some(self.config.realm)
+                || base.prior_width != Some(self.config.address_width)
+                || base.prior_outbound_hop_key_generation
+                    != evidence.original_base.prior_outbound_hop_key_generation
+                || base.prior_inbound_hop_key_generation
+                    != evidence.original_base.prior_inbound_hop_key_generation
+                || base.previous_session() != Some(expected_high)
+                || base.runtime_instance != evidence.original_base.runtime_instance
+                || base.caller_owner_instance != evidence.original_base.caller_owner_instance
+                || base.domain != evidence.original_base.domain
+                || base.domain_generation != evidence.original_base.domain_generation
+                || proof.runtime_instance() != base.runtime_instance
+                || proof.persistence_owner_instance() != self.config.persistence_owner_instance
+                || proof.caller_owner_instance() != base.caller_owner_instance
+                || proof.domain() != base.domain
+                || proof.domain_generation() != base.domain_generation
+                || proof.record_generation() != base.expected_record_generation
+                || proof.witness_generation() != base.expected_record_generation
+                || evidence
+                    .original_base
+                    .expected_record_generation
+                    .checked_add(1)
+                    != Some(proof.record_generation())
+                || proof.foundation_transaction_id() != evidence.original_base.next_transaction_id
+                || proof.foundation_transaction_id().checked_add(1)
+                    != Some(base.next_transaction_id)
+                || proof.body_digest() != base.expected_body_digest
+                || proof.body_bytes() != SESSION_RECORD_BYTES_U32
+                || proof.operation_kind() != SESSION_OPERATION_KIND
+                || proof.volatile_continuation() != evidence.original_base.volatile_continuation
+            {
+                return Err(Error::Security);
+            }
+        } else if !base.same_durable_record(evidence.original_base) {
+            return Err(Error::Replay);
+        }
+        Ok(expected_high)
+    }
+
+    /// Verify old and new routed identity proof pairs, require the exact same-root V1 split,
+    /// and prepare the sole local durable transition. A low endpoint may skip exactly one
+    /// Session and key generation; no general Session API accepts that skip.
+    /// # Errors
+    /// Wrong local history, fences, scope, signatures, deadline or capacity rejects.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_origin_reauth_recovery_session(
+        &mut self,
+        crypto: &mut impl CryptoProvider,
+        signer: &mut impl crate::PeerReauthProvider,
+        plan: crate::OriginReauthRecoveryPlan,
+        previous: SessionHandle,
+        proofs: HandshakeProof<'_>,
+        base: DurabilityBase,
+        facts: CurrentFacts,
+        retained: crate::OriginReauthRecoveryEvidence<'_>,
+        work: &mut ucn_digest::DigestWorkspace,
+    ) -> Result<(SessionHandle, SessionDurabilityRequirement)> {
+        let v = plan.record;
+        let r = v.record;
+        let old = retained.previous_flight.record;
+        let old_end = retained.original_base.absolute_deadline_us;
+        let original_timeout = old_end
+            .checked_sub(retained.previous_flight.started_us)
+            .ok_or(Error::Replay)?;
+        let recovery_by = old_end
+            .checked_add(original_timeout)
+            .ok_or(Error::Exhausted)?
+            .min(retained.previous_flight.parent_deadline_us);
+        let expected_high = self
+            .check_origin_reauth_recovery_history(previous, facts, &base, retained, true, work)?;
+        if r.realm != self.config.realm
+            || r.width != self.config.address_width
+            || plan.initiator != retained.previous_flight.initiator
+            || original_timeout == 0
+            || plan.started_us > facts.now_us
+            || !(old_end..recovery_by).contains(&plan.started_us)
+            || plan.parent_deadline_us != retained.previous_flight.parent_deadline_us
+            || plan.started_us.checked_add(original_timeout) != Some(base.absolute_deadline_us)
+            || base.absolute_deadline_us >= plan.parent_deadline_us
+            || r.transaction <= old.transaction
+            || r.initiator_nonce == old.initiator_nonce
+            || r.responder_nonce == old.responder_nonce
+            || r.service != old.service
+            || [r.initiator, r.responder] != [old.initiator, old.responder]
+            || r.origin_suite != old.origin_suite
+            || r.origin_keys != old.origin_keys
+            || r.session_max_duration_us != old.session_max_duration_us
+            || r.previous_session != expected_high.session_generation.get()
+            || r.previous_origin_key_generation != expected_high.origin_tx.key_generation
+            || r.previous_transcript_digest != expected_high.transcript_digest
+            || v.responder_session != old.previous_session
+            || v.responder_origin_key_generation != old.previous_origin_key_generation
+            || v.responder_transcript_digest != old.previous_transcript_digest
+            || !(32..=128).contains(&proofs.bytes.len())
+            || proofs.bytes.len() % 2 != 0
+            || retained.hello_challenge.bytes.len() != proofs.bytes.len()
+        {
+            return Err(Error::Security);
+        }
+        let c = plan.candidate(base.previous_session().ok_or(Error::Replay)?, work)?;
+        if !self.peer_is_fenced(c.local, c.peer) {
+            return Err(Error::State);
+        }
+        let n = proofs.bytes.len() / 2;
+        let mut old_message = [0; crate::ORIGIN_REAUTH_SIGN_BYTES];
+        for (index, stage, principal) in [
+            (0, 0, old.initiator.principal),
+            (1, 1, old.responder.principal),
+        ] {
+            let responder_nonce = if stage == 0 { 0 } else { old.responder_nonce };
+            crate::OriginReauthRecord {
+                stage,
+                responder_nonce,
+                ..old
+            }
+            .signing_message(&mut old_message)?;
+            self.verify_origin_recovery_signature(
+                signer,
+                principal,
+                &old_message,
+                &retained.hello_challenge.bytes[index * n..(index + 1) * n],
+            )?;
+        }
+        let mut message = [0; crate::ORIGIN_REAUTH_RECOVERY_SIGN_BYTES];
+        for (index, stage, principal) in
+            [(0, 1, r.responder.principal), (1, 2, r.initiator.principal)]
+        {
+            crate::OriginReauthRecoveryRecord {
+                record: crate::OriginReauthRecord { stage, ..r },
+                ..v
+            }
+            .signing_message(&mut message)?;
+            self.verify_origin_recovery_signature(
+                signer,
+                principal,
+                &message,
+                &proofs.bytes[index * n..(index + 1) * n],
+            )?;
+        }
+        self.prepare_session(crypto, c, proofs, base, facts, !plan.initiator)
+    }
+
+    /// Validate cold-start V1 evidence against the verified latest Session readback
+    /// without loading that historical Session into any live slot.
+    /// # Errors
+    /// Wrong durable tuple, Scope, Authority's externally checked binding, or proofs reject.
+    pub fn verify_cold_origin_history(
+        &mut self,
+        signer: &mut impl crate::PeerReauthProvider,
+        evidence: &crate::OriginColdEvidence,
+        base: &DurabilityBase,
+        work: &mut ucn_digest::DigestWorkspace,
+    ) -> Result<(crate::OriginReauthRecord, HandshakeCandidate)> {
+        let old = evidence.response()?;
+        let target = evidence.binding();
+        let high = base.previous_session().ok_or(Error::Replay)?;
+        let mut message = [0; crate::ORIGIN_REAUTH_SIGN_BYTES];
+        old.signing_message(&mut message)?;
+        let digest = ucn_digest::sha256(&message, work);
+        if target.session_domain_id != base.domain.id
+            || !self.config.session_domains.iter().any(|entry| {
+                entry.domain == base.domain && entry.peer_principal == old.responder.principal
+            })
+            || base.runtime_instance != self.config.runtime_instance
+            || base.caller_owner_instance != self.config.persistence_business_owner_instance
+            || target.record_generation != base.expected_record_generation
+            || target.foundation_transaction.checked_add(1) != Some(base.next_transaction_id)
+            || target.session_body_digest != base.expected_body_digest
+            || old.realm != self.config.realm
+            || old.width != self.config.address_width
+            || base.prior_realm != Some(old.realm)
+            || base.prior_width != Some(old.width)
+            || [high.local, high.peer] != [old.initiator, old.responder]
+            || high.hop_profile != HopProfile::H0
+            || high.hop_tx.is_some()
+            || high.hop_rx.is_some()
+            || high.session_generation.get() != old.next_session
+            || [high.origin_tx.key_generation, high.origin_rx.key_generation]
+                != [old.next_origin_key_generation; 2]
+            || [high.origin_tx.suite as u8, high.origin_rx.suite as u8] != [old.origin_suite; 2]
+            || [high.origin_tx.key_id.get(), high.origin_rx.key_id.get()] != old.origin_keys
+            || high.transcript_digest != digest
+            || high.origin_fingerprint.bytes() != digest[..16]
+            || self.sessions.iter().any(|slot| {
+                slot.occupied
+                    && slot.candidate.is_some_and(|c| {
+                        c.local.principal == high.local.principal
+                            && c.peer.principal == high.peer.principal
+                    })
+            })
+        {
+            return Err(Error::Security);
+        }
+        for (stage, principal, nonce, proof) in [
+            (0, old.initiator.principal, 0, evidence.hello_proof()),
+            (
+                1,
+                old.responder.principal,
+                old.responder_nonce,
+                evidence.challenge_proof(),
+            ),
+        ] {
+            crate::OriginReauthRecord {
+                stage,
+                responder_nonce: nonce,
+                ..old
+            }
+            .signing_message(&mut message)?;
+            self.verify_origin_recovery_signature(signer, principal, &message, proof)?;
+        }
+        Ok((old, high))
+    }
+
+    /// Prepare only the cold high side's ordinary next generation. Retained lower evidence
+    /// cannot authorize this controller to skip an extra local Session generation.
+    /// # Errors
+    /// A live peer, mismatched roles, old nonce, or incorrect proof rejects.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_cold_origin_recovery_session(
+        &mut self,
+        crypto: &mut impl CryptoProvider,
+        signer: &mut impl crate::PeerReauthProvider,
+        plan: crate::OriginReauthRecoveryPlan,
+        proofs: HandshakeProof<'_>,
+        base: DurabilityBase,
+        facts: CurrentFacts,
+        evidence: &crate::OriginColdEvidence,
+        work: &mut ucn_digest::DigestWorkspace,
+    ) -> Result<(SessionHandle, SessionDurabilityRequirement)> {
+        let (old, high) = self.verify_cold_origin_history(signer, evidence, &base, work)?;
+        let v = plan.record;
+        let r = v.record;
+        let n = evidence.hello_proof().len();
+        if !plan.initiator
+            || r.stage != 2
+            || plan.started_us > facts.now_us
+            || base.absolute_deadline_us >= plan.parent_deadline_us
+            || evidence.consumed_transaction() != Some(r.transaction)
+            || [old.initiator_nonce, old.responder_nonce].contains(&r.initiator_nonce)
+            || r.responder_nonce == old.responder_nonce
+            || r.realm != old.realm
+            || r.width != old.width
+            || r.service != old.service
+            || [r.initiator, r.responder] != [old.initiator, old.responder]
+            || r.origin_suite != old.origin_suite
+            || r.origin_keys != old.origin_keys
+            || r.session_max_duration_us != old.session_max_duration_us
+            || v.responder_session != old.previous_session
+            || v.responder_origin_key_generation != old.previous_origin_key_generation
+            || v.responder_transcript_digest != old.previous_transcript_digest
+            || proofs.bytes.len() != 2 * n
+        {
+            return Err(Error::Security);
+        }
+        let candidate = plan.candidate(high, work)?;
+        let mut message = [0; crate::ORIGIN_REAUTH_RECOVERY_SIGN_BYTES];
+        for (index, stage, principal) in
+            [(0, 1, r.responder.principal), (1, 2, r.initiator.principal)]
+        {
+            crate::OriginReauthRecoveryRecord {
+                record: crate::OriginReauthRecord { stage, ..r },
+                ..v
+            }
+            .signing_message(&mut message)?;
+            self.verify_origin_recovery_signature(
+                signer,
+                principal,
+                &message,
+                &proofs.bytes[index * n..(index + 1) * n],
+            )?;
+        }
+        self.prepare_session(crypto, candidate, proofs, base, facts, false)
+    }
+
+    fn verify_origin_recovery_signature(
+        &mut self,
+        signer: &mut impl crate::PeerReauthProvider,
+        principal: [u8; 16],
+        message: &[u8],
+        proof: &[u8],
+    ) -> Result<()> {
+        let claim = self.next_claim(5)?;
+        let lease = self.config.provider_gate.try_enter(claim)?;
+        let verified = signer.verify_reauth(principal, message, proof);
+        self.config.provider_gate.leave(lease)?;
+        verified
     }
 
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)] // Shared validation and atomic publication.
@@ -971,8 +1397,7 @@ impl<'a, const SESSIONS: usize, const REPLAY_SLOTS: usize>
                 || (rule.context_fingerprint != candidate.origin_fingerprint
                     && (!matches!(candidate.hop_profile, HopProfile::H1 | HopProfile::H3)
                         || rule.context_fingerprint != candidate.hop_fingerprint))
-                || (rule.protocol_opcode != 0
-                    && ProtocolOpcode::try_from(rule.protocol_opcode).is_err())
+                || !valid_acl_opcode(rule.protocol_opcode)
                 || rules[..i].contains(rule)
             {
                 return Err(Error::Argument);
@@ -1330,9 +1755,7 @@ impl<'a, const SESSIONS: usize, const REPLAY_SLOTS: usize>
         let slot = self.slot(request.session)?;
         let candidate = slot.candidate.ok_or(Error::State)?;
         validate_active_slot(slot, candidate, facts)?;
-        if request.protocol_opcode != 0
-            && ProtocolOpcode::try_from(request.protocol_opcode).is_err()
-        {
+        if !valid_acl_opcode(request.protocol_opcode) {
             return Err(Error::Argument);
         }
         if slot.acl.unwrap_or(self.config.acl).iter().any(|rule| {
@@ -1683,6 +2106,12 @@ impl<'a, const SESSIONS: usize, const REPLAY_SLOTS: usize>
     pub const fn runtime_instance(&self) -> u32 {
         self.config.runtime_instance
     }
+
+    /// Exact configured Security business owner for Foundation continuations.
+    #[must_use]
+    pub const fn persistence_caller_instance(&self) -> u16 {
+        self.config.persistence_business_owner_instance
+    }
     /// Configured shared callback gate, not a session/authorization capability.
     /// 已配置共享回调门，不是会话或授权权限。
     #[must_use]
@@ -1702,6 +2131,64 @@ impl<'a, const SESSIONS: usize, const REPLAY_SLOTS: usize>
                         || slot.phase == SessionPhase::Fenced
                 })
         })
+    }
+
+    /// Require the entire current ACTIVE H1 candidate to equal the trusted Foundation readback.
+    /// # Errors
+    /// Unrelated, fenced, stale, or non-H1 candidates are rejected.
+    pub fn check_live_peer_reauth_candidate(
+        &self,
+        predecessor: SessionHandle,
+        base: &DurabilityBase,
+        now: u64,
+    ) -> Result<()> {
+        let c = base.prior_session.ok_or(Error::Replay)?;
+        let current = self.slot(predecessor)?;
+        if c.hop_profile != HopProfile::H1
+            || current.phase != SessionPhase::Active
+            || current.candidate != Some(c)
+            || now >= c.expires_at_us
+            || base.runtime_instance != self.config.runtime_instance
+            || base.caller_owner_instance != self.config.persistence_business_owner_instance
+            || base.prior_realm != Some(self.config.realm)
+            || base.prior_width != Some(self.config.address_width)
+            || !self
+                .config
+                .session_domains
+                .iter()
+                .any(|r| r.domain == base.domain && r.peer_principal == c.peer.principal)
+        {
+            return Err(Error::Security);
+        }
+        Ok(())
+    }
+
+    /// Require recovery history with no volatile Session slot for the exact target pair.
+    /// # Errors
+    /// Wrong H1 history, Owner/domain or any existing target slot rejects.
+    pub fn check_cold_peer_reauth_history(&self, base: &DurabilityBase) -> Result<()> {
+        let c = base.prior_session.ok_or(Error::Replay)?;
+        if c.hop_profile != HopProfile::H1
+            || base.runtime_instance != self.config.runtime_instance
+            || base.caller_owner_instance != self.config.persistence_business_owner_instance
+            || base.prior_realm != Some(self.config.realm)
+            || base.prior_width != Some(self.config.address_width)
+            || !self
+                .config
+                .session_domains
+                .iter()
+                .any(|r| r.domain == base.domain && r.peer_principal == c.peer.principal)
+            || self.sessions.iter().any(|slot| {
+                slot.occupied
+                    && slot.candidate.is_some_and(|old| {
+                        old.local.principal == c.local.principal
+                            && old.peer.principal == c.peer.principal
+                    })
+            })
+        {
+            return Err(Error::Security);
+        }
+        Ok(())
     }
 
     pub(crate) const fn owner_instance(&self) -> u32 {

@@ -84,6 +84,28 @@ fn c0_bootstrap(payload: &[u8]) -> C0Frame<'_> {
     }
 }
 
+#[test]
+fn restart_wake_is_bound_direct_c0_only() {
+    let mut frame = c0_bootstrap(&[]);
+    frame.opcode = ProtocolOpcode::try_from(0x001b).expect("registered wake opcode");
+    frame.source = C0Address::Bound(NodeAddress::new(9, AddressWidth::A1).unwrap());
+    frame.destination = C0Address::Bound(NodeAddress::new(8, AddressWidth::A1).unwrap());
+    frame.source_binding_generation = BindingGeneration::active(7).unwrap();
+    frame.destination_binding_generation = BindingGeneration::active(6).unwrap();
+    frame.common.traffic_class = TrafficClass::Q2;
+    frame.common.interaction = InteractionRole::Request;
+    let mut wire = [0; 64];
+    let n = encode_c0_o0_h0(&frame, AddressWidth::A1, HopProfile::H0, &mut wire).unwrap();
+    assert_eq!(
+        decode_c0_o0_h0(&wire[..n], AddressWidth::A1, HopProfile::H0).unwrap(),
+        frame
+    );
+    wire[2] = 2;
+    assert!(decode_c0_o0_h0(&wire[..n], AddressWidth::A1, HopProfile::H0).is_err());
+    frame.destination = frame.source;
+    assert!(encode_c0_o0_h0(&frame, AddressWidth::A1, HopProfile::H0, &mut wire).is_err());
+}
+
 #[allow(clippy::too_many_arguments)]
 fn c1_data(
     width: AddressWidth,

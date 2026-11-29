@@ -22,8 +22,15 @@ static UCN_I_STACK_PHASE ucn_result_t peer(ucn_i_native_routed_t *b, uint16_t in
     bool ready; ucn_result_t r;
     if (b->now >= b->expires_at || b->neighbor_fenced[index]) { return UCN_ERR_STATE; }
 #if UCN_FEATURE_NATIVE_DYNAMIC_ENABLED
+    if(b->silent_admitted_until[index] && (b->now>=b->silent_admitted_until[index] ||
+       (b->silent_capability[index] && !b->silent_capability[index]->selected_ready))) return UCN_ERR_ACCESS;
     if(b->dynamic) { r=ucn_i_native_dynamic_neighbor(b->dynamic,index,127U,b->now); if(r!=UCN_OK) return r; }
 #endif
+    /* Stage the operation in the coordinator's existing scratch before the
+     * link/session checks, so their stack does not retain opcode/direction. */
+    memset(&c->access, 0, sizeof(c->access)); c->access.session = n->session;
+    c->access.protocol_opcode = opcode; c->access.direction = direction;
+    memcpy(c->access.context_fingerprint, n->control_fingerprint, 16U);
     memset(&c->ingress, 0, sizeof(c->ingress));
     r = ucn_i_adapter_link_snapshot(b->adapter, n->link_slot,
         &c->ingress.link_generation, &c->ingress.frame_mtu, &ready);
@@ -33,9 +40,6 @@ static UCN_I_STACK_PHASE ucn_result_t peer(ucn_i_native_routed_t *b, uint16_t in
     if (r != UCN_OK) { return r; }
     r = ucn_i_security_session_get(n->security, n->session, &c->session);
     if (r != UCN_OK || c->session.origin_level != UCN_I_ORIGIN_O1 || c->session.hop_profile != UCN_I_HOP_PROFILE_H1) { return UCN_ERR_SECURITY; }
-    memset(&c->access, 0, sizeof(c->access)); c->access.session = n->session;
-    c->access.protocol_opcode = opcode; c->access.direction = direction;
-    memcpy(c->access.context_fingerprint, n->control_fingerprint, 16U);
     r = ucn_i_security_control_authorize(n->security, &c->access, &c->facts);
     if (r != UCN_OK) { return r; }
     c->ingress.peer.address = n->facts.peer.address; c->ingress.peer.generation = n->facts.peer.binding_generation;

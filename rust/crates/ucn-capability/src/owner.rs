@@ -345,6 +345,22 @@ impl<const PEERS: usize> CapabilityOwner<PEERS> {
         authenticated: AuthenticatedPeerView,
         now_us: u64,
     ) -> Result<PeerCapabilityRef> {
+        let staged = self.stage_cached_initial_peer(source, authenticated, now_us)?;
+        let reference = staged.reference();
+        staged.publish();
+        Ok(reference)
+    }
+
+    /// Preflight initial authenticated publication; commit only when the paired registry accepts it.
+    /// # Errors
+    /// Bad authentication, duplicate peer, incompatible local policy or full table rejects.
+    #[doc(hidden)]
+    pub fn stage_cached_initial_peer<const SRC: usize>(
+        &mut self,
+        source: &CapabilityOwner<SRC>,
+        authenticated: AuthenticatedPeerView,
+        now_us: u64,
+    ) -> Result<CapabilityReplacement<'_, PEERS>> {
         let value = self.cached_import(source, authenticated, self.local_record, now_us)?;
         if self.peers.iter().filter_map(|p| p.value).any(|old| {
             old.peer_ref.principal == value.peer_ref.principal
@@ -357,14 +373,11 @@ impl<const PEERS: usize> CapabilityOwner<PEERS> {
             .iter()
             .position(|p| !p.occupied)
             .ok_or(Error::NoSpace)?;
-        let reference = value.peer_ref;
-        CapabilityReplacement {
+        Ok(CapabilityReplacement {
             owner: self,
             slot,
             value,
-        }
-        .publish();
-        Ok(reference)
+        })
     }
 
     fn cached_import<const SRC: usize>(

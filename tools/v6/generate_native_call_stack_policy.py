@@ -17,19 +17,32 @@ SOURCES = {'h0': 'src/runtime/ucn_native_session.c', 'h1': 'src/runtime/ucn_nati
 FIELDS = {'binding', 'local_view', 'preflight', 'start', 'stop', 'step', 'send', 'poll', 'validate'}
 DYNAMIC_SOURCES = ('ucn_native_join.c', 'ucn_native_join_durability.c',
     'ucn_native_reauth.c', 'ucn_native_reauth_durability.c',
-    'ucn_native_capability.c', 'ucn_native_dynamic.c')
-DYNAMIC_SUPPORT_SOURCES = ('src/persistence/ucn_persistence.c',)
+    'ucn_native_capability.c', 'ucn_native_dynamic.c', 'ucn_native_match.c',
+    'ucn_native_routed_reauth.c',
+    'ucn_native_routed_reauth_durability.c', 'ucn_native_routed_reauth_cold.c')
+DYNAMIC_SUPPORT_SOURCES = ('src/persistence/ucn_persistence.c', 'src/security/ucn_routed_reauth_codec.c')
+DYNAMIC_ROUTED_EXPORTS = {
+    'src/runtime/ucn_native_routed.c:' + s
+    for s in ('ucn_i_native_match_attach', 'ucn_i_match_parent', 'ucn_i_match_stage',
+              'ucn_i_routed_reauth_carrier_enable', 'ucn_i_routed_reauth_carrier_send',
+              'ucn_i_native_routed_silent_attach', 'ucn_i_native_routed_silent_current',
+              'ucn_i_native_routed_silent_fence', 'ucn_i_native_routed_silent_stage',
+              'ucn_i_native_routed_silent_publish', 'ucn_i_native_routed_silent_detach')
+}
 REAUTH_WRAPPER = {'source': 'src/security/ucn_security_session.c',
     'expression': 'call->verify_identity', 'replaces_boundary': 'crypto',
-    'targets': ['src/runtime/ucn_native_reauth_durability.c:verify_with_budget']}
+    'targets': ['src/runtime/ucn_native_reauth_durability.c:verify_with_budget',
+                'src/runtime/ucn_native_routed_reauth_durability.c:verify_recovery_with_budget']}
 REAUTH_BINDING = {'source': 'src/runtime/ucn_native_reauth_durability.c',
     'object': 'call', 'member': '->', 'field': 'verify_identity', 'target': 'verify_with_budget'}
+RECOVERY_BINDING = {'source': 'src/runtime/ucn_native_routed_reauth_durability.c',
+    'object': 'call', 'member': '->', 'field': 'verify_identity', 'target': 'verify_recovery_with_budget'}
 
 
 def exported(source):
     code = (ROOT/source).read_text(encoding='utf-8')
     return {source+':'+n for n in re.findall(
-        r'^(?:ucn_result_t|bool|void)\s+(ucn_\w+)\(', code, re.M)}
+        r'^(?:UCN_I_STACK_PHASE\s+)?(?:ucn_result_t|bool|void)\s+(ucn_\w+)\(', code, re.M)}
 
 CALLBACK_APIS = ('ucn_publisher_create', 'ucn_subscription_create', 'ucn_native_check_schema',
     'ucn_publish', 'ucn_native_send', 'ucn_publisher_close', 'ucn_subscription_close',
@@ -44,6 +57,10 @@ def expected(policy):
         selected = policy['assemblies'][assembly]
         entries = set(selected['entries'])
         wanted = public | exported(source)
+        if assembly == 'h1':
+            if not DYNAMIC_ROUTED_EXPORTS <= wanted:
+                raise ValueError('Native matching entry inventory changed')
+            wanted -= DYNAMIC_ROUTED_EXPORTS
         if entries != wanted:
             raise ValueError('Native entry inventory changed: '+assembly)
         bindings = {}
@@ -70,15 +87,17 @@ def expected(policy):
     dynamic = policy['assemblies']['dynamic']
     wanted = set().union(*(exported(s) for s in
         tuple('src/runtime/'+s for s in DYNAMIC_SOURCES)+DYNAMIC_SUPPORT_SOURCES))
+    wanted |= DYNAMIC_ROUTED_EXPORTS
     if dynamic.get('inherits') != 'h1' or set(dynamic['entries']) != wanted:
         raise ValueError('Native entry inventory changed: dynamic')
-    if dynamic.get('bindings') != [REAUTH_BINDING] or dynamic.get('indirect') != [REAUTH_WRAPPER]:
+    if dynamic.get('bindings') != [REAUTH_BINDING, RECOVERY_BINDING] or dynamic.get('indirect') != [REAUTH_WRAPPER]:
         raise ValueError('dynamic must inherit the reviewed h1 Backend without replacement')
     # The specialized Security verifier is bound by this Root to a protocol
     # budget wrapper, not directly to an opaque product crypto callback.
-    code = (ROOT/REAUTH_BINDING['source']).read_text(encoding='utf-8')
-    if re.findall(r'call->verify_identity\s*=\s*(\w+)\s*;', code) != ['verify_with_budget']:
-        raise ValueError('Reauth verifier wrapper factory binding changed')
+    for binding in (REAUTH_BINDING, RECOVERY_BINDING):
+        code = (ROOT/binding['source']).read_text(encoding='utf-8')
+        if re.findall(r'call->verify_identity\s*=\s*(\w+)\s*;', code) != [binding['target']]:
+            raise ValueError('Reauth verifier wrapper factory binding changed: '+binding['source'])
     # These are the documented callback-safe Native APIs. They are protocol
     # continuations, not hidden in an external application's stack allowance.
     for mapping in policy['shared']['indirect']:

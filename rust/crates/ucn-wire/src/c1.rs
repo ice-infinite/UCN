@@ -55,7 +55,9 @@ fn validate_payload(common: CommonHeader, payload: &[u8]) -> Result<()> {
                 return Err(Error::Malformed);
             }
             let opcode = ProtocolOpcode::try_from(read_u16_be(payload, 0))?;
-            if (kind == PayloadKind::Diagnostic) != opcode.is_diagnostic() {
+            if opcode == ProtocolOpcode::PeerRestartWake
+                || (kind == PayloadKind::Diagnostic) != opcode.is_diagnostic()
+            {
                 return Err(Error::Malformed);
             }
             Ok(())

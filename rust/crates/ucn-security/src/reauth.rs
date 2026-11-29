@@ -12,6 +12,106 @@ pub const REAUTH_SIGN_DOMAIN: &[u8] = b"UCN6-PEER-REAUTH-V2";
 /// Fixed local-control fragment prefix, not an ordinary Data header.
 /// 固定局部控制分片前缀，不是普通Data头。
 pub const REAUTH_FRAGMENT_PREFIX: usize = 18;
+/// Fixed signed advisory Restart Wake body.
+pub const RESTART_WAKE_BYTES: usize = 80;
+/// Separate identity-signature domain for advisory wakeup.
+pub const RESTART_WAKE_SIGN_DOMAIN: &[u8; 25] = b"UCN6-PEER-RESTART-WAKE-V1";
+
+/// An advisory wake from the configured responder; not an authorization to fence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PeerRestartWake {
+    /// Exact identity Realm.
+    pub realm: RealmId,
+    /// Local responder Binding.
+    pub sender: Binding,
+    /// Configured fixed initiator Binding.
+    pub receiver: Binding,
+    /// Sender's local physical link ID.
+    pub link_id: u16,
+    /// Sender's local physical instance.
+    pub link_generation: u32,
+    /// Fresh independent advisory nonce; equals C0 transaction.
+    pub nonce: u64,
+}
+
+impl PeerRestartWake {
+    fn validate(self, width: AddressWidth) -> Result<()> {
+        for b in [self.sender, self.receiver] {
+            NodeAddress::new(b.address.get(), width).map_err(|_| Error::Malformed)?;
+            if b.generation.is_unbound() || b.principal == [0; 16] || b.principal == [255; 16] {
+                return Err(Error::Malformed);
+            }
+        }
+        if self.sender.address == self.receiver.address
+            || self.sender.principal == self.receiver.principal
+            || self.link_id == 0
+            || self.link_generation == 0
+            || self.nonce == 0
+        {
+            return Err(Error::Malformed);
+        }
+        Ok(())
+    }
+
+    /// Canonical big-endian body, unchanged output on error.
+    /// # Errors
+    /// Wrong Binding, link, nonce or size rejects.
+    pub fn encode(self, width: AddressWidth, out: &mut [u8]) -> Result<()> {
+        self.validate(width)?;
+        if out.len() != RESTART_WAKE_BYTES {
+            return Err(Error::NoSpace);
+        }
+        out.fill(0);
+        out[0] = 1;
+        out[4..8].copy_from_slice(&self.realm.get().to_be_bytes());
+        for (p, binding) in [(8, self.sender), (32, self.receiver)] {
+            out[p..p + 4].copy_from_slice(&binding.address.get().to_be_bytes());
+            out[p + 4..p + 8].copy_from_slice(&binding.generation.get().to_be_bytes());
+            out[p + 8..p + 24].copy_from_slice(&binding.principal);
+        }
+        out[56..58].copy_from_slice(&self.link_id.to_be_bytes());
+        out[60..64].copy_from_slice(&self.link_generation.to_be_bytes());
+        out[64..72].copy_from_slice(&self.nonce.to_be_bytes());
+        Ok(())
+    }
+
+    /// Strict raw decode without giving the caller a trusted Binding.
+    /// # Errors
+    /// Version, roles, reserved fields, link, nonce or size mismatch rejects.
+    pub fn decode(width: AddressWidth, b: &[u8]) -> Result<Self> {
+        if b.len() != RESTART_WAKE_BYTES
+            || b[0] != 1
+            || b[1..4] != [0; 3]
+            || b[58..60] != [0; 2]
+            || b[72..] != [0; 8]
+        {
+            return Err(Error::Malformed);
+        }
+        let u32at = |o: usize| -> Result<u32> {
+            Ok(u32::from_be_bytes(
+                b[o..o + 4].try_into().map_err(|_| Error::Malformed)?,
+            ))
+        };
+        let binding = |o| -> Result<Binding> {
+            Ok(Binding {
+                address: NodeAddress::new(u32at(o)?, width).map_err(|_| Error::Malformed)?,
+                generation: BindingGeneration::active(u32at(o + 4)?)
+                    .map_err(|_| Error::Malformed)?,
+                principal: b[o + 8..o + 24].try_into().map_err(|_| Error::Malformed)?,
+            })
+        };
+        let wake = Self {
+            realm: RealmId::new(u32at(4)?).map_err(|_| Error::Malformed)?,
+            sender: binding(8)?,
+            receiver: binding(32)?,
+            link_id: u16::from_be_bytes([b[56], b[57]]),
+            link_generation: u32at(60)?,
+            nonce: u64::from_be_bytes(b[64..72].try_into().map_err(|_| Error::Malformed)?),
+        };
+        wake.validate(width)?;
+        Ok(wake)
+    }
+}
 /// Borrowed structural fragment; no authentication claim. 借用结构分片，不表示已认证。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PeerReauthFragment<'a> {
@@ -27,12 +127,16 @@ pub struct PeerReauthFragment<'a> {
     pub data: &'a [u8],
 }
 impl PeerReauthFragment<'_> {
-    fn validate(self) -> Result<()> {
+    fn validate(self, wake: bool) -> Result<()> {
         let offset = usize::from(self.index) * 80;
         let total = usize::from(self.total_bytes);
-        if self.stage > 3
+        let model = if wake {
+            self.stage == 4 && (97..=145).contains(&total)
+        } else {
+            self.stage <= 3 && (225..=273).contains(&total)
+        };
+        if !model
             || self.transaction == 0
-            || !(225..=273).contains(&total)
             || offset >= total
             || self.data.len() != (total - offset).min(80)
         {
@@ -46,7 +150,19 @@ impl PeerReauthFragment<'_> {
 /// # Errors
 /// Invalid geometry or insufficient output rejects.
 pub fn encode_peer_reauth_fragment(f: PeerReauthFragment<'_>, out: &mut [u8]) -> Result<usize> {
-    f.validate()?;
+    encode_fragment(f, out, false)
+}
+/// Serialize the separate stage-4 two-piece Restart Wake carrier.
+/// # Errors
+/// Invalid dimensions, version-independent stage, or output size rejects.
+pub fn encode_peer_restart_wake_fragment(
+    f: PeerReauthFragment<'_>,
+    out: &mut [u8],
+) -> Result<usize> {
+    encode_fragment(f, out, true)
+}
+fn encode_fragment(f: PeerReauthFragment<'_>, out: &mut [u8], wake: bool) -> Result<usize> {
+    f.validate(wake)?;
     let n = REAUTH_FRAGMENT_PREFIX + f.data.len();
     if out.len() < n {
         return Err(Error::NoSpace);
@@ -68,6 +184,15 @@ pub fn encode_peer_reauth_fragment(f: PeerReauthFragment<'_>, out: &mut [u8]) ->
 /// # Errors
 /// Any noncanonical field/length rejects.
 pub fn decode_peer_reauth_fragment(b: &[u8]) -> Result<PeerReauthFragment<'_>> {
+    decode_fragment(b, false)
+}
+/// Decode only the separate stage-4 two-piece Restart Wake carrier.
+/// # Errors
+/// Wrong stage, size, count, reserved or transaction rejects.
+pub fn decode_peer_restart_wake_fragment(b: &[u8]) -> Result<PeerReauthFragment<'_>> {
+    decode_fragment(b, true)
+}
+fn decode_fragment(b: &[u8], wake: bool) -> Result<PeerReauthFragment<'_>> {
     if b.len() < 19 || b.len() > 98 || b[0] != 1 || b[8] != 80 || b[9] != 0 {
         return Err(Error::Malformed);
     }
@@ -78,7 +203,7 @@ pub fn decode_peer_reauth_fragment(b: &[u8]) -> Result<PeerReauthFragment<'_>> {
         transaction: u64::from_be_bytes(b[10..18].try_into().map_err(|_| Error::Malformed)?),
         data: &b[18..],
     };
-    f.validate()?;
+    f.validate(wake)?;
     if usize::from(b[3]) != usize::from(f.total_bytes).div_ceil(80)
         || u16::from_be_bytes([b[6], b[7]]) != u16::from(f.index) * 80
     {
@@ -88,6 +213,14 @@ pub fn decode_peer_reauth_fragment(b: &[u8]) -> Result<PeerReauthFragment<'_>> {
 }
 /// Product-bound identity signatures, not old Session tags. 身份签名，不是旧Session Tag。
 pub trait PeerReauthProvider {
+    /// Allocate a fresh nonzero nonce from the product's one-shot source. The passive
+    /// mode calls this only after verifying the matching identity's Wake or Hello.
+    /// # Errors
+    /// Unsupported, unavailable, or exhausted randomness must fail closed.
+    fn fresh_reauth_nonce(&mut self) -> Result<u64> {
+        Err(Error::Unsupported)
+    }
+
     /// Sign the exact domain-separated bytes with this principal's identity key.
     /// 使用精确Principal身份密钥签名全部域隔离字节。
     /// # Errors

@@ -13,6 +13,10 @@ use ucn_native::{
 };
 #[path = "native/handoff.rs"]
 mod handoff;
+#[path = "native/mixed_match.rs"]
+mod mixed_match;
+#[path = "native/origin_handoff.rs"]
+mod origin_handoff;
 
 #[test]
 fn native_routed_api_uses_current_endpoint_and_original_receive_metadata() {
@@ -135,9 +139,12 @@ fn native_local_channel_must_fit_an_actual_outbound_endpoint_policy() {
 }
 
 fn permanent_nodes(encrypted: bool) -> [&'static mut Node<'static>; 3] {
+    permanent_nodes_mtu(encrypted, 256)
+}
+fn permanent_nodes_mtu(encrypted: bool, mtu: usize) -> [&'static mut Node<'static>; 3] {
     let [a, b, c] = core::array::from_fn(|id| {
         let mut result = None;
-        with_store(|p, m| result = Some(permanent_node(id, encrypted, p, m)));
+        with_store(|p, m| result = Some(permanent_node_mtu(id, encrypted, mtu, p, m)));
         result.unwrap()
     });
     admit_mesh(a, b, c);
@@ -149,6 +156,36 @@ fn permanent_node(
     store: &mut Store<'_>,
     media: &mut MeshMedia,
 ) -> &'static mut Node<'static> {
+    permanent_node_mtu(id, encrypted, 256, store, media)
+}
+fn permanent_node_mtu(
+    id: usize,
+    encrypted: bool,
+    mtu: usize,
+    store: &mut Store<'_>,
+    media: &mut MeshMedia,
+) -> &'static mut Node<'static> {
+    permanent_node_origin(id, encrypted, mtu, store, media, 1)
+}
+fn permanent_node_origin(
+    id: usize,
+    encrypted: bool,
+    mtu: usize,
+    store: &mut Store<'_>,
+    media: &mut MeshMedia,
+    generation: u32,
+) -> &'static mut Node<'static> {
+    permanent_node_origin_fixture(id, encrypted, mtu, store, media, generation, false)
+}
+fn permanent_node_origin_fixture(
+    id: usize,
+    encrypted: bool,
+    mtu: usize,
+    store: &mut Store<'_>,
+    media: &mut MeshMedia,
+    generation: u32,
+    origin_reauth: bool,
+) -> &'static mut Node<'static> {
     let gate = Box::leak(Box::new(
         CallbackGate::new(101 + u32::try_from(id).unwrap()).unwrap(),
     ));
@@ -157,20 +194,134 @@ fn permanent_node(
     ));
     let domains = Box::leak(Box::new([DOMAINS[1], DOMAINS[2], DOMAINS[3]]));
     let mut cs = candidates(id);
+    let mut successor = None;
     if id != 1 {
         let mut end = c1_path::endpoint_candidate(id, 2 - id);
+        if origin_reauth {
+            end.transcript_digest = [0x55; 32];
+        }
         if encrypted {
             end.origin_level = SecurityLevel::Confidential;
             end.origin_tx.suite = SuiteId::OriginAes128Gcm;
             end.origin_rx.suite = SuiteId::OriginAes128Gcm;
         }
         cs.push(end);
+        if generation != 1 {
+            end.session_generation = PeerSessionGeneration::new(generation).unwrap();
+            end.origin_tx.key_generation = generation;
+            end.origin_rx.key_generation = generation;
+            end.origin_fingerprint = Fingerprint::new([24; 16]).unwrap();
+            end.hop_fingerprint = Fingerprint::new([25; 16]).unwrap();
+            end.transcript_digest = [26; 32];
+            successor = Some(end);
+        }
     }
     let ds = Box::leak(rules(&cs).into_boxed_slice());
-    let acl = Box::leak(acl(&cs).into_boxed_slice());
-    Box::leak(Box::new(node(
-        id, 256, gate, ingress, domains, &cs, ds, acl, store, media,
-    )))
+    let mut acl = acl(&cs);
+    if let Some(next) = successor {
+        let aliases: Vec<_> = acl
+            .iter()
+            .filter(|r| r.context_fingerprint == Fingerprint::new([20; 16]).unwrap())
+            .map(|r| AclRule {
+                context_fingerprint: next.origin_fingerprint,
+                ..*r
+            })
+            .collect();
+        acl.extend(aliases);
+    }
+    let control_acl: Vec<_> = acl
+        .iter()
+        .filter(|r| r.protocol_opcode == 0)
+        .map(|r| AclRule {
+            service: ServiceId::new(0x41).unwrap(),
+            ..*r
+        })
+        .collect();
+    acl.extend(control_acl);
+    if origin_reauth {
+        for hop in cs.iter().filter(|c| c.hop_profile == HopProfile::H1) {
+            for protocol_opcode in 0x17..=0x1a {
+                for direction in [AccessDirection::Inbound, AccessDirection::Outbound] {
+                    acl.push(AclRule {
+                        peer_principal: hop.peer.principal,
+                        peer_binding_generation: hop.peer.generation,
+                        context_fingerprint: hop.hop_fingerprint,
+                        service: ServiceId::new(0x43).unwrap(),
+                        protocol_opcode,
+                        direction,
+                    });
+                }
+            }
+        }
+    }
+    let acl = Box::leak(acl.into_boxed_slice());
+    let mut n = node(id, mtu, gate, ingress, domains, &cs, ds, acl, store, media);
+    if let Some(next) = successor {
+        let old = n.peers[2 - id].unwrap();
+        n.security.fence(old.session).unwrap();
+        n.security.retire_fenced(old.session).unwrap();
+        let domain = ds.last().unwrap().domain;
+        let session = activate_at(&mut n.security, store, media, next, domain, 14);
+        n.counters
+            .0
+            .push((session, Counter(1), Hop(1), OriginCounter(1)));
+        n.peers[2 - id] = Some(JournalPeer {
+            session,
+            fingerprint: next.origin_fingerprint,
+            ..old
+        });
+    }
+    Box::leak(Box::new(n))
+}
+
+#[cfg(feature = "peer-reauth")]
+fn rust_cold_fixture(now: u64) -> &'static mut Node<'static> {
+    let gate = Box::leak(Box::new(CallbackGate::new(902).unwrap()));
+    let ingress = Box::leak(Box::new(MeshIngress::new(903).unwrap()));
+    let domains = Box::leak(Box::new([DOMAINS[1], DOMAINS[2], DOMAINS[3]]));
+    // Fresh Authority/Binding leases are a prerequisite from the product
+    // trust service, not part of Origin crash recovery. The Host provisions
+    // the current parents separately; no previous in-memory Owner is reused.
+    let mut identity = None;
+    with_store(|p, m| identity = Some(bindings(gate, domains, p, m)));
+    let (identity, bindings) = identity.unwrap();
+    let hop = candidates(2)[0];
+    let origin_rule = c1_path::endpoint_candidate(2, 0);
+    let cs = [hop, origin_rule];
+    let ds = Box::leak(rules(&cs).into_boxed_slice());
+    let security = security_mesh(gate, ds, &[]);
+    let mut adapter = MeshAdapter::new(903, ingress).unwrap();
+    let link = adapter.open_link(1, 18, 127).unwrap();
+    adapter.try_set_rx_enabled(true).unwrap();
+    let caps = CapabilityOwner::new(CapabilityConfig {
+        runtime_instance: 1,
+        security_owner_instance: 8,
+        realm: RealmId::new(1).unwrap(),
+        local_record: super::super::capability_join::record(18, 127),
+        capability_lease_us: 2500,
+        discovery_lease_us: 2500,
+    })
+    .unwrap();
+    let node = Node {
+        id: 2,
+        identity,
+        bindings,
+        security,
+        caps,
+        peers: [None; 3],
+        adapter,
+        ingress,
+        link,
+        root: RouteRuntime::new(route_config(252), gate).unwrap(),
+        routes: RouteOwner::new(route_owner(hop.local, 272).config(), now).unwrap(),
+        crypto: ReauthCrypto {
+            expected: hop,
+            record: None,
+        },
+        counters: Counters(Vec::new()),
+        driver: Driver::new(DriverSubmit::Complete(TerminalOutcome::Success)),
+    };
+    Box::leak(Box::new(node))
 }
 fn admit_mesh(a: &mut Node<'_>, b: &mut Node<'_>, c: &mut Node<'_>) {
     advertise(a, b);
@@ -188,8 +339,10 @@ struct ReplyProbe {
     armed: Cell<bool>,
     token: Cell<Option<TxToken>>,
     unknown_cancel: bool,
+    hold_origin_control: bool,
 }
 type Outbox = RefCell<Vec<(u32, Vec<u8>)>>;
+type MeshRouted = RoutedNode<'static, 3, 12, 6, 2, 2, 256, 2, 4, 8, 2>;
 type NativeMeshBackend = NativeRoutedBackend<
     'static,
     'static,
@@ -249,7 +402,12 @@ impl PeerTxDriver for MediaDriver {
         }
         self.sent.borrow_mut().push((to, frame.to_vec()));
         if let Some(probe) = self.reply_probe {
-            if frame.get(27..29) == Some(&[1, 5]) && probe.armed.replace(false) {
+            let selected = if probe.hold_origin_control {
+                frame.len() == 101 && frame[0] == 0x61
+            } else {
+                frame.get(27..29) == Some(&[1, 5])
+            };
+            if selected && probe.armed.replace(false) {
                 assert!(probe.token.replace(Some(token)).is_none());
                 return DriverSubmit::Submitted;
             }
@@ -333,28 +491,119 @@ fn native_root_with_peer_filter(
     [Option<RoutePeerHandle>; 3],
     ucn_native::Handle,
 ) {
+    native_root_fixture(node, delayed, backpressure, reply_probe, only, None)
+}
+
+fn native_root_fixture(
+    node: &'static mut Node<'static>,
+    delayed: bool,
+    backpressure: usize,
+    reply_probe: Option<&'static ReplyProbe>,
+    only: Option<usize>,
+    typed: Option<([u8; 32], u16)>,
+) -> (
+    NativeFixture,
+    [Option<RoutePeerHandle>; 3],
+    ucn_native::Handle,
+) {
+    native_root_fixture_with(
+        node,
+        delayed,
+        backpressure,
+        reply_probe,
+        only,
+        typed,
+        |_| {},
+        None,
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "local project fixture controls the real adapters"
+)]
+fn native_root_fixture_with(
+    node: &'static mut Node<'static>,
+    delayed: bool,
+    backpressure: usize,
+    reply_probe: Option<&'static ReplyProbe>,
+    only: Option<usize>,
+    typed: Option<([u8; 32], u16)>,
+    configure: impl FnOnce(&mut MeshRouted),
+    origin_proof: Option<&'static test_cipher::FixtureOriginProof>,
+) -> (
+    NativeFixture,
+    [Option<RoutePeerHandle>; 3],
+    ucn_native::Handle,
+) {
+    let start = if typed.is_some_and(|(_, bytes)| bytes == 4) {
+        1500
+    } else {
+        30
+    };
+    native_root_fixture_with_at(
+        node,
+        delayed,
+        backpressure,
+        reply_probe,
+        only,
+        typed,
+        configure,
+        origin_proof,
+        None,
+        20,
+        start,
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "time and port are explicit test inputs"
+)]
+fn native_root_fixture_with_at(
+    node: &'static mut Node<'static>,
+    delayed: bool,
+    backpressure: usize,
+    reply_probe: Option<&'static ReplyProbe>,
+    only: Option<usize>,
+    typed: Option<([u8; 32], u16)>,
+    configure: impl FnOnce(&mut MeshRouted),
+    origin_proof: Option<&'static test_cipher::FixtureOriginProof>,
+    maintenance: Option<MeshRouted>,
+    setup_at: u64,
+    start_at: u64,
+) -> (
+    NativeFixture,
+    [Option<RoutePeerHandle>; 3],
+    ucn_native::Handle,
+) {
     // Every Peer has one Origin Endpoint for this Service. Direct peers reuse
     // the actual H1 Session; AC uses a different end-to-end H0 Session.
     let mut handles = Vec::new();
     let mut neighbors = [None; 3];
-    let mut routed = RoutedNode::<3, 12, 6, 2, 2, 256, 2, 4, 8, 2>::new(
-        route_config(180 + u32::try_from(node.id).unwrap()),
-        node.routes.config(),
-        100,
-        DatagramConfig {
-            lifetime_us: 1500,
-            max_hops: HopLimit::new(8).unwrap(),
-            required_capability_bits: 0,
-        },
-        node.identity.callback_gate(),
-    )
-    .unwrap();
+    let maintains_hop = maintenance.is_some();
+    let mut routed = maintenance.unwrap_or_else(|| {
+        let mut new = MeshRouted::new(
+            route_config(180 + u32::try_from(node.id).unwrap()),
+            node.routes.config(),
+            100,
+            DatagramConfig {
+                lifetime_us: 1500,
+                max_hops: HopLimit::new(8).unwrap(),
+                required_capability_bits: 0,
+            },
+            node.identity.callback_gate(),
+        )
+        .unwrap();
+        configure(&mut new);
+        new
+    });
     for (remote, neighbor) in neighbors.iter_mut().enumerate() {
-        if only.is_some_and(|expected| remote != expected) {
+        if typed.is_none() && only.is_some_and(|expected| remote != expected) {
             continue;
         }
-        if remote.abs_diff(node.id) == 1 {
-            let (peer, cap) = peer_reference(node, remote, 20);
+        if remote.abs_diff(node.id) == 1 && !maintains_hop {
+            let (peer, cap) = peer_reference(node, remote, setup_at);
             *neighbor = Some(
                 routed
                     .register_neighbor(
@@ -367,18 +616,18 @@ fn native_root_with_peer_filter(
                         &node.adapter,
                         1,
                         100 + u32::try_from(remote).unwrap(),
-                        20,
+                        setup_at,
                     )
                     .unwrap(),
             );
         }
-        if remote != node.id {
+        if remote != node.id && (typed.is_none() || only == Some(remote)) {
             let peer = node.peers[remote].unwrap();
             let h = routed
                 .register_endpoint(
                     peer.session,
                     CurrentFacts {
-                        now_us: 20,
+                        now_us: setup_at,
                         ..peer.facts
                     },
                     peer.fingerprint,
@@ -390,13 +639,38 @@ fn native_root_with_peer_filter(
                     },
                     &node.identity,
                     &node.security,
-                    20,
+                    setup_at,
                 )
                 .unwrap();
             handles.push(RoutedNativeEndpoint {
                 endpoint: h,
                 principal_digest: u64::try_from(remote + 1).unwrap(),
             });
+            if typed.is_some() {
+                let endpoint = routed
+                    .register_endpoint(
+                        peer.session,
+                        CurrentFacts {
+                            now_us: setup_at,
+                            ..peer.facts
+                        },
+                        peer.fingerprint,
+                        [node.bindings[node.id], node.bindings[remote]],
+                        DatagramEndpointPolicy {
+                            service: ServiceId::new(0x41).unwrap(),
+                            traffic_ceiling: TrafficClass::Q2,
+                            max_payload_bytes: 64,
+                        },
+                        &node.identity,
+                        &node.security,
+                        setup_at,
+                    )
+                    .unwrap();
+                handles.push(RoutedNativeEndpoint {
+                    endpoint,
+                    principal_digest: u64::try_from(remote + 1).unwrap(),
+                });
+            }
         }
     }
     node.adapter.try_set_rx_enabled(false).unwrap();
@@ -407,28 +681,64 @@ fn native_root_with_peer_filter(
         reply_probe,
     }));
     let id = node.id;
+    let crypto = test_cipher::TestCrypto::new(initial(
+        fixed_binding(id),
+        fixed_binding((id + 1) % 3),
+        id < (id + 1) % 3,
+    ))
+    .with_origin_reauth_proof(origin_proof);
+    let crypto = if typed.is_some_and(|(_, bytes)| bytes == 4) {
+        crypto.with_c_fixture_tag()
+    } else {
+        crypto
+    };
     let resources = NativeRoutedResources {
         identity: &node.identity,
         security: &mut node.security,
         capabilities: &mut node.caps,
         adapter: &mut node.adapter,
-        crypto: Box::leak(Box::new(test_cipher::TestCrypto::new(initial(
-            fixed_binding(id),
-            fixed_binding((id + 1) % 3),
-            id < (id + 1) % 3,
-        )))),
+        crypto: Box::leak(Box::new(crypto)),
         counters: &mut node.counters,
         driver,
         scratch: Box::leak(Box::new(SecurityPacketWorkspace::<320>::new())),
+    };
+    let (data, control) = if typed.is_some() {
+        (Some(handles[0].endpoint), Some(handles[1].endpoint))
+    } else {
+        (None, None)
     };
     let backend = NativeRoutedBackend::new(
         Box::leak(Box::new(routed)),
         resources,
         Box::leak(handles.into_boxed_slice()),
         u64::try_from(id + 1).unwrap(),
-        20,
+        setup_at,
     )
     .unwrap();
+    let backend = if let Some((fingerprint, payload_bytes)) = typed {
+        backend
+            .with_type_match(Box::leak(Box::new([ucn_runtime::TypeMatchStorage::new(
+                ucn_runtime::TypeMatchConfig {
+                    data: data.unwrap(),
+                    control: control.unwrap(),
+                    descriptor: ucn_runtime::TypeDescriptor {
+                        schema_id: 1,
+                        revision: 1,
+                        payload_bytes,
+                        fingerprint,
+                    },
+                    transmit: true,
+                    receive: true,
+                    transaction_id: 123,
+                    attempts: 8,
+                    retry_us: 100,
+                    timeout_us: 1400,
+                },
+            )])))
+            .expect("independent current Origin context is eligible without a direct neighbour")
+    } else {
+        backend
+    };
     #[cfg(feature = "peer-reauth")]
     let backend = backend
         .with_native_retry(Box::leak(Box::new(ucn_runtime::NativeRetryStorage::new())))
@@ -436,6 +746,9 @@ fn native_root_with_peer_filter(
     let backend = Box::leak(Box::new(backend));
     let inbox = Box::leak(Box::new(Inbox::<4>::new()));
     let mut channel = channel(id);
+    if let Some((_, bytes)) = typed {
+        channel.payload_bytes = bytes;
+    }
     if let Some(other) = only {
         let binding = fixed_binding(other);
         channel.targets = [None; 8];
@@ -459,8 +772,76 @@ fn native_root_with_peer_filter(
     } else {
         None
     };
-    root.start(30).unwrap();
+    root.start(start_at).unwrap();
     ((root, receiver, sent, retained), neighbors, subscription)
+}
+
+#[test]
+fn native_m6_matches_independent_origin_over_opaque_two_hop_path() {
+    let [a, b, c] = permanent_nodes(false);
+    let links = [
+        (a.ingress, a.link),
+        (b.ingress, b.link),
+        (c.ingress, c.link),
+    ];
+    let ((mut a, ar, at, _), _, _) =
+        native_root_fixture(a, false, 0, None, Some(2), Some(([0x19; 32], 3)));
+    let (mut b, br, bt, _) = native_root(b, false);
+    let ((mut c, cr, ct, _), _, _) =
+        native_root_fixture(c, false, 0, None, Some(0), Some(([0x19; 32], 3)));
+    let pa = a.commands().publisher(1).unwrap();
+    let pc = c.commands().publisher(1).unwrap();
+    assert_eq!(a.commands().publish(pa, b"abc"), Err(Error::Access));
+    let mut pending = VecDeque::new();
+    let mut sent = [false; 2];
+    let mut control = [0; 3];
+    for now in 31..1400 {
+        for (id, (root, out)) in [(&mut a, at), (&mut b, bt), (&mut c, ct)]
+            .into_iter()
+            .enumerate()
+        {
+            root.step(now, 48).unwrap();
+            root.dispatch(now, 8).unwrap();
+            for (to, frame) in core::mem::take(&mut *out.borrow_mut()) {
+                let to = usize::try_from(to - 100).unwrap();
+                assert_eq!(id.abs_diff(to), 1);
+                if frame[0] == 0x61 {
+                    assert!(matches!(frame.len(), 48 | 101));
+                    control[id] += usize::from(frame.len() == 101);
+                }
+                pending.push_back((id, to, frame));
+            }
+        }
+        for _ in 0..pending.len() {
+            let (from, to, frame) = pending.pop_front().unwrap();
+            match links[to].0.rx_publish(
+                links[to].1,
+                &frame,
+                RxMeta {
+                    timestamp_us: now,
+                    sender_discriminator: 100 + u32::try_from(from).unwrap(),
+                },
+            ) {
+                Ok(_) => (),
+                Err(Error::NoSpace) => pending.push_back((from, to, frame)),
+                other => panic!("unexpected carrier RX {other:?}"),
+            }
+        }
+        if !sent[0] {
+            sent[0] = a.commands().publish(pa, b"abc").is_ok();
+        }
+        if !sent[1] {
+            sent[1] = c.commands().publish(pc, b"cba").is_ok();
+        }
+        if !ar.0.borrow().is_empty() && !cr.0.borrow().is_empty() {
+            break;
+        }
+    }
+    assert!(sent.into_iter().all(|v| v));
+    assert_eq!(&ar.0.borrow()[0].payload[..3], b"cba");
+    assert_eq!(&cr.0.borrow()[0].payload[..3], b"abc");
+    assert!(br.0.borrow().is_empty());
+    assert!(control.into_iter().all(|n| n >= 2), "{control:?}");
 }
 
 #[test]

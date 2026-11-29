@@ -1,7 +1,7 @@
 #include "internal/ucn_native_reauth.h"
 #include <string.h>
 #define TRY(x) do { ucn_result_t r_=(x); if(r_!=UCN_OK)return r_; } while(0)
-#define P(r) ((r)->config.parents->config)
+#define P(r) ((r)->ports)
 static const uint8_t domain[]="UCN6-PEER-REAUTH-V2";
 static uint32_t get32(const uint8_t *b)
 { return (uint32_t)b[0]<<24 | (uint32_t)b[1]<<16 | (uint32_t)b[2]<<8 | b[3]; }
@@ -33,7 +33,11 @@ ucn_result_t ucn_i_native_reauth_load_base(ucn_i_native_reauth_t *r)
     bool fenced; TRY(read_base(r)); r->previous=r->scratch.durable.decoded;
     if(r->config.link_generation<r->previous.link_generation)return UCN_ERR_SECURITY;
     TRY(ucn_i_security_peer_is_fenced(P(r).security,&r->previous.local,&r->previous.peer,&fenced));
-    if(!fenced)return UCN_ERR_STATE;
+    if(r->config.silent && !r->config.silent->restarted) {
+        TRY(ucn_i_security_session_candidate_get(P(r).security,r->config.silent->predecessor,&r->candidate));
+        if(fenced || memcmp(&r->candidate,&r->previous,sizeof(r->previous))) return UCN_ERR_SECURITY;
+        memset(&r->candidate,0,sizeof(r->candidate));
+    } else if(!fenced)return UCN_ERR_STATE;
     r->base.domain_id=P(r).session_domain_id;
     r->base.domain_generation=r->scratch.durable.domain.domain_generation;
     r->base.expected_record_generation=r->scratch.durable.domain.record_generation;
@@ -87,7 +91,8 @@ ucn_result_t ucn_i_native_reauth_persist(ucn_i_native_reauth_t *r,uint64_t now)
     ucn_i_security_reauth_call_t *call; ucn_persistence_request_t *request;
     const ucn_i_security_requirement_view_t *q; ucn_i_persist_record_meta_t *m;
     ucn_result_t result;
-    if(r->work || r->active || r->tx_live || (r->phase!=4U && r->phase!=5U))return UCN_ERR_STATE;
+    if(r->work || r->active || r->tx_live || (r->phase!=4U && r->phase!=5U) ||
+       (r->config.silent && (!r->fresh_verified || (!r->config.silent->restarted&&!r->fence_confirmed))))return UCN_ERR_STATE;
     TRY(ucn_i_native_reauth_check(r,now,true)); TRY(ucn_i_native_reauth_candidate(r));
     /* Handshake TTL limits IO/replies, not an already durable Session. The
      * actual Foundation request below is still bounded by the original TTL. */

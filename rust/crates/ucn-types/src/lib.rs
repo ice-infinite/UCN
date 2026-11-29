@@ -872,6 +872,7 @@ protocol_opcodes! {
     PeerSessionAccept = 0x0014,
     PeerSessionCommit = 0x0015,
     PeerSessionAbort = 0x0016,
+    PeerRestartWake = 0x001B,
     NeighborHello = 0x0101,
     NeighborKeepalive = 0x0102,
     CapabilityAdvertise = 0x0103,
@@ -1061,6 +1062,6 @@ mod tests {
         for opcode in ProtocolOpcode::ALL {
             assert_eq!(ProtocolOpcode::try_from(u16::from(*opcode)), Ok(*opcode));
         }
-        assert_eq!(ProtocolOpcode::ALL.len(), 100);
+        assert_eq!(ProtocolOpcode::ALL.len(), 101);
     }
 }

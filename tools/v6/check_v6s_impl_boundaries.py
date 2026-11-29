@@ -51,6 +51,7 @@ def main() -> int:
     security_sources = {
         "src/security/ucn_security_scaffold.c",
         "src/security/ucn_security_session.c",
+        "src/security/ucn_routed_reauth_codec.c",
     }
     impl04_sources = {
         "src/admission/ucn_admission.c",
@@ -108,7 +109,10 @@ def main() -> int:
     impl09_sources = {"src/runtime/ucn_composition.c"}
     native_session_sources = {"src/runtime/ucn_native_session.c"}
     native_routed_sources = {"src/runtime/ucn_native_routed.c", "src/runtime/ucn_native_route_control.c"}
-    native_dynamic_sources = {"src/runtime/ucn_native_dynamic.c"}
+    native_dynamic_sources = {"src/runtime/ucn_native_dynamic.c", "src/runtime/ucn_native_match.c",
+                              "src/runtime/ucn_native_routed_reauth.c",
+                              "src/runtime/ucn_native_routed_reauth_durability.c",
+                              "src/runtime/ucn_native_routed_reauth_cold.c"}
     native_leaf_targets = {
         "ucn_native_join": {"src/runtime/ucn_native_join.c", "src/runtime/ucn_native_join_durability.c"},
         "ucn_native_capability": {"src/runtime/ucn_native_capability.c"},
@@ -156,9 +160,12 @@ def main() -> int:
         "src/internal/ucn_native_routed.h",
         "src/internal/ucn_native_route_control.h",
         "src/internal/ucn_native_dynamic.h",
+        "src/internal/ucn_native_match.h",
         "src/internal/ucn_native_join.h",
         "src/internal/ucn_native_capability.h",
         "src/internal/ucn_native_reauth.h",
+        "src/internal/ucn_routed_reauth.h",
+        "src/internal/ucn_native_routed_reauth.h",
         "src/internal/ucn_stack.h",
     }
     actual_core_sources = {
@@ -193,7 +200,7 @@ def main() -> int:
         for path in (root / "src" / directory).glob("*.c")
     }
     if actual_module_scaffold_sources != (
-        module_scaffold_sources | {"src/security/ucn_security_session.c"} |
+        module_scaffold_sources | security_sources |
         impl04_sources | impl05_sources | impl06_sources | impl07_sources |
         impl08_realtime_sources | impl08_group_sources |
         impl08_cluster_sources
@@ -272,6 +279,10 @@ def main() -> int:
             errors.append(f"Native leaf target source differs from registry: {target}")
     if source_set(cmake_block(cmake, "target_sources", "ucn_native_routed")) != native_dynamic_sources:
         errors.append("Native dynamic Coordinator target source differs from registry")
+    if source_set(cmake_block(cmake, "target_sources", "ucn_v6s_security_session")) != {
+        "src/security/ucn_routed_reauth_codec.c",
+    }:
+        errors.append("Native dynamic Security codec target source differs from registry")
     common_block = cmake_block(cmake, "add_library", "ucn_common")
     coordinator_block = cmake_block(cmake, "add_library", "ucn_coordinator")
     module_scaffold_block = cmake_block(

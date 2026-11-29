@@ -35,6 +35,64 @@ pub struct RoutedReauthVisit<F> {
     pub visit: F,
 }
 
+/// Exclusive visit of one signed C0 lane before the old H1 peer may be fenced.
+/// Other C0 traffic, this peer's active H1 data, and siblings remain in the normal RX path.
+pub struct RoutedSilentReauthVisit<F> {
+    /// Exact active predecessor registration.
+    pub predecessor: RoutePeerHandle,
+    /// Trusted product's one bounded leaf visit; no mutable Security access.
+    pub visit: F,
+}
+
+/// Fence the exact peer only after the live leaf proves this transaction's fresh mutual signature.
+pub struct RoutedSilentReauthFence<'v, 'id, 'g, const B: usize> {
+    /// Exact active predecessor registration.
+    pub predecessor: RoutePeerHandle,
+    /// The exact leaf, never a caller-supplied boolean.
+    pub leaf: &'v PeerReauthRuntime<'id, 'g, B>,
+}
+
+/// Abandon exactly one still-unfenced live attempt without disabling shared RX.
+pub struct RoutedSilentReauthAbandon<'v, 'id, 'g, const B: usize> {
+    /// Active predecessor, left unchanged.
+    pub predecessor: RoutePeerHandle,
+    /// Exact private leaf; real Driver obligations are retained until terminal.
+    pub leaf: &'v mut PeerReauthRuntime<'id, 'g, B>,
+}
+
+/// Restricted live maintenance resources; no durable mutation or counter access.
+pub struct RoutedSilentReauthIo<
+    'v,
+    'id,
+    'g,
+    'i,
+    DR,
+    const N: usize,
+    const S: usize,
+    const R: usize,
+    const L: usize,
+    const T: usize,
+    const X: usize,
+    const B: usize,
+> {
+    /// Exact currently active H1 predecessor, used only to bind the fresh leaf.
+    pub previous: crate::JournalPeer,
+    /// Immutable current Identity.
+    pub identity: &'id IdentityOwner<'g, N>,
+    /// Exact Identity handles in local/peer order.
+    pub parents: [BindingHandle; 2],
+    /// Immutable Security required for current-history verification.
+    pub security: &'v SecurityOwner<'g, S, R>,
+    /// Existing Adapter is leased only for this visit.
+    pub adapter: &'v mut AdapterOwner<'i, L, T, X, B>,
+    /// Actual directed product driver.
+    pub driver: &'v mut DR,
+    /// Exact driver discriminator, never accepted as authentication.
+    pub locator: u32,
+    /// Link/lifetime/capabilities are existing product policy, not inherited remote state.
+    pub local_capability: ucn_capability::CapabilityRecord,
+}
+
 /// Trusted Host request to reopen the exact fenced predecessor's physical Link slot.
 /// The original Native registration remains fenced. Only after prior leaves and
 /// physical work have retired may a strictly newer Link host a fresh signed leaf.
@@ -230,6 +288,296 @@ impl<
     const T: usize,
     const X: usize,
     const W: usize,
+> BackendMaintenance<RoutedSilentReauthVisit<F>>
+    for NativeRoutedBackend<
+        'a,
+        'g,
+        'i,
+        DR,
+        CP,
+        CB,
+        P,
+        C,
+        Q,
+        A,
+        E,
+        B,
+        D,
+        V,
+        RR,
+        SS,
+        N,
+        S,
+        R,
+        K,
+        L,
+        T,
+        X,
+        W,
+    >
+where
+    F: for<'v> FnOnce(
+        RoutedSilentReauthIo<'v, 'a, 'g, 'i, DR, N, S, R, L, T, X, B>,
+        u64,
+    ) -> Result<O>,
+{
+    type Output = O;
+
+    fn maintain<const CHANNELS: usize>(
+        &mut self,
+        command: RoutedSilentReauthVisit<F>,
+        _: NativeMaintenance<'_, CHANNELS>,
+        now: u64,
+    ) -> Result<O> {
+        if self.lifecycle != Lifecycle::Running
+            || now < self.now
+            || self.retry_active()
+            || self.reauth_expiring.is_some()
+            || self.reauth_link.is_some()
+            || self.origin_reauth_lease.is_some()
+            || self.reauth_lane.is_some_and(|h| h != command.predecessor)
+        {
+            return Err(Error::State);
+        }
+        let old = self.node.native_lineage(command.predecessor)?;
+        self.node.native_retry_peer(
+            command.predecessor,
+            self.io.identity,
+            self.io.security,
+            self.io.capabilities,
+            self.io.adapter,
+            now,
+        )?;
+        let link = self.renewal_link(command.predecessor, &old)?;
+        let mut local_capability = self.io.capabilities.local().0;
+        check_reauth_mtu::<B>(
+            self.io.security.address_width(),
+            self.io.adapter.link_mtu(link)?,
+            local_capability.link.link_frame_mtu,
+        )?;
+        local_capability.link.link_instance_generation = link.instance_generation();
+        self.node
+            .reserve_restart_reauth_rx(link, old.locator, self.io.security.address_width());
+        self.reauth_lane = Some(command.predecessor);
+        self.now = now;
+        (command.visit)(
+            RoutedSilentReauthIo {
+                previous: old.peer,
+                identity: self.io.identity,
+                parents: old.parents,
+                security: self.io.security,
+                adapter: self.io.adapter,
+                driver: self.io.driver,
+                locator: old.locator,
+                local_capability,
+            },
+            now,
+        )
+    }
+}
+
+impl<
+    'g,
+    DR: PeerTxDriver,
+    CP: CryptoProvider,
+    CB: RoutedCounterBank,
+    const P: usize,
+    const C: usize,
+    const Q: usize,
+    const A: usize,
+    const E: usize,
+    const B: usize,
+    const D: usize,
+    const V: usize,
+    const RR: usize,
+    const SS: usize,
+    const N: usize,
+    const S: usize,
+    const R: usize,
+    const K: usize,
+    const L: usize,
+    const T: usize,
+    const X: usize,
+    const W: usize,
+> BackendMaintenance<RoutedSilentReauthFence<'_, '_, 'g, B>>
+    for NativeRoutedBackend<
+        '_,
+        'g,
+        '_,
+        DR,
+        CP,
+        CB,
+        P,
+        C,
+        Q,
+        A,
+        E,
+        B,
+        D,
+        V,
+        RR,
+        SS,
+        N,
+        S,
+        R,
+        K,
+        L,
+        T,
+        X,
+        W,
+    >
+{
+    type Output = bool;
+    fn maintain<const CHANNELS: usize>(
+        &mut self,
+        command: RoutedSilentReauthFence<'_, '_, 'g, B>,
+        scopes: NativeMaintenance<'_, CHANNELS>,
+        now: u64,
+    ) -> Result<bool> {
+        let old = self.node.native_lineage(command.predecessor)?;
+        let link = self.renewal_link(command.predecessor, &old)?;
+        if self.reauth_lane != Some(command.predecessor)
+            || !self.node.owns_restart_reauth_rx(
+                link,
+                old.locator,
+                self.io.security.address_width(),
+            )
+            || !command
+                .leaf
+                .matches_native_lane(link, old.locator, old.parents)
+        {
+            return Err(Error::State);
+        }
+        command
+            .leaf
+            .check_live_fence(old.peer.session, self.io.adapter, self.io.security, now)?;
+        let drained = self.maintain(
+            crate::RoutedPeerControl::Fence(command.predecessor),
+            scopes,
+            now,
+        )?;
+        self.node.reserve_reauth_rx(Some((link, old.locator, None)));
+        Ok(drained)
+    }
+}
+
+impl<
+    'g,
+    DR: PeerTxDriver,
+    CP: CryptoProvider,
+    CB: RoutedCounterBank,
+    const P: usize,
+    const C: usize,
+    const Q: usize,
+    const A: usize,
+    const E: usize,
+    const B: usize,
+    const D: usize,
+    const V: usize,
+    const RR: usize,
+    const SS: usize,
+    const N: usize,
+    const S: usize,
+    const R: usize,
+    const K: usize,
+    const L: usize,
+    const T: usize,
+    const X: usize,
+    const W: usize,
+> BackendMaintenance<RoutedSilentReauthAbandon<'_, '_, 'g, B>>
+    for NativeRoutedBackend<
+        '_,
+        'g,
+        '_,
+        DR,
+        CP,
+        CB,
+        P,
+        C,
+        Q,
+        A,
+        E,
+        B,
+        D,
+        V,
+        RR,
+        SS,
+        N,
+        S,
+        R,
+        K,
+        L,
+        T,
+        X,
+        W,
+    >
+{
+    type Output = bool;
+    fn maintain<const CHANNELS: usize>(
+        &mut self,
+        command: RoutedSilentReauthAbandon<'_, '_, 'g, B>,
+        _: NativeMaintenance<'_, CHANNELS>,
+        now: u64,
+    ) -> Result<bool> {
+        let old = self.node.native_lineage(command.predecessor)?;
+        let link = self.renewal_link(command.predecessor, &old)?;
+        if self.lifecycle != Lifecycle::Running
+            || now < self.now
+            || self.reauth_lane != Some(command.predecessor)
+            || !self.node.owns_restart_reauth_rx(
+                link,
+                old.locator,
+                self.io.security.address_width(),
+            )
+            || !command
+                .leaf
+                .matches_native_lane(link, old.locator, old.parents)
+        {
+            return Err(Error::State);
+        }
+        // Authority and Capability may already have expired. Retirement is
+        // scoped by the exact previously selected lane, never live permission.
+        self.now = now;
+        let mut driver = ReplyDriver(self.io.driver, old.locator);
+        let quiet =
+            command
+                .leaf
+                .abandon_unfenced(old.peer.session, self.io.adapter, &mut driver, now)?;
+        if quiet {
+            self.node.reserve_reauth_rx(None);
+            self.reauth_lane = None;
+        }
+        Ok(quiet)
+    }
+}
+
+impl<
+    'a,
+    'g,
+    'i,
+    DR: PeerTxDriver,
+    CP: CryptoProvider,
+    CB: RoutedCounterBank,
+    F,
+    O,
+    const P: usize,
+    const C: usize,
+    const Q: usize,
+    const A: usize,
+    const E: usize,
+    const B: usize,
+    const D: usize,
+    const V: usize,
+    const RR: usize,
+    const SS: usize,
+    const N: usize,
+    const S: usize,
+    const R: usize,
+    const K: usize,
+    const L: usize,
+    const T: usize,
+    const X: usize,
+    const W: usize,
 > BackendMaintenance<RoutedReauthVisit<F>>
     for NativeRoutedBackend<
         'a,
@@ -273,6 +621,7 @@ where
         let old = self.renewal_scope(command.predecessor, &scopes, now)?;
         if self.retry_active()
             || self.reauth_expiring.is_some()
+            || self.origin_reauth_lease.is_some()
             || self.reauth_lane.is_some_and(|h| h != command.predecessor)
         {
             return Err(Error::State);
@@ -376,7 +725,11 @@ impl<
         now: u64,
     ) -> Result<LinkHandle> {
         let old = self.renewal_scope(command.predecessor, &scopes, now)?;
-        if self.reauth_lane.is_some() || self.reauth_expiring.is_some() || self.retry_active() {
+        if self.reauth_lane.is_some()
+            || self.reauth_expiring.is_some()
+            || self.retry_active()
+            || self.origin_reauth_lease.is_some()
+        {
             return Err(Error::State);
         }
         self.node

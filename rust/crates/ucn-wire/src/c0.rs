@@ -1,7 +1,7 @@
 use ucn_types::{
     AddressWidth, BindingGeneration, C0TransactionId, DeliveryGuarantee, Error, HeaderContract,
-    HopProfile, NodeAddress, OpcodeDomain, OriginSecurity, PayloadKind, ProtocolOpcode, RealmId,
-    Result,
+    HopProfile, InteractionRole, NodeAddress, OpcodeDomain, OriginSecurity, PayloadKind,
+    ProtocolOpcode, RealmId, Result, TrafficClass,
 };
 
 use crate::common::{
@@ -117,6 +117,16 @@ fn validate_frame(frame: &C0Frame<'_>, width: AddressWidth, profile: HopProfile)
     let source_unbound = frame.source_binding_generation.is_unbound();
     let destination_unbound = frame.destination_binding_generation.is_unbound();
     if source_unbound != destination_unbound {
+        return Err(Error::Argument);
+    }
+    if frame.opcode == ProtocolOpcode::PeerRestartWake
+        && (source_unbound
+            || source == destination
+            || frame.common.hop_limit.get() != 1
+            || frame.common.traffic_class != TrafficClass::Q2
+            || frame.common.interaction != InteractionRole::Request
+            || frame.common.delivery != DeliveryGuarantee::BestEffort)
+    {
         return Err(Error::Argument);
     }
 

@@ -8,6 +8,12 @@ use crate::{NativeLineage, RoutePeerHandle};
 use ucn_native::ServiceUse;
 use ucn_native::{BackendMaintenance, NativeMaintenance, ServiceScope};
 
+mod origin;
+pub use origin::*;
+#[cfg(feature = "peer-reauth")]
+mod autonomous_origin;
+#[cfg(feature = "peer-reauth")]
+pub use autonomous_origin::*;
 #[cfg(feature = "peer-reauth")]
 mod reauth;
 #[cfg(feature = "peer-reauth")]
@@ -103,6 +109,18 @@ impl<
                 },
             };
             let requirement = facade.service_use(entry)?;
+            #[cfg(feature = "peer-reauth")]
+            if self.node.matches.iter().any(|row| {
+                row.context
+                    .get()
+                    .is_some_and(|ctx| ctx.control.slot() == handle.slot())
+            }) {
+                use_[handle.slot()] = Some(ServiceUse {
+                    inbound: true,
+                    outbound: true,
+                    payload_bytes: 56,
+                });
+            }
             if requirement.is_some() {
                 scopes[handle.slot()] = Some(entry);
                 #[cfg(feature = "peer-reauth")]
@@ -190,6 +208,16 @@ impl<
             scopes.retire_services_after(&members, false, || {
                 self.node.fence_neighbor(handle, self.io.security, now)
             })?;
+            let lineage = self.node.native_lineage(handle)?;
+            for row in self.node.matches {
+                if row
+                    .context
+                    .get()
+                    .is_some_and(|ctx| lineage.endpoints[ctx.data.slot()].is_some())
+                {
+                    row.fence();
+                }
+            }
         }
         self.now = now;
         #[cfg(feature = "peer-reauth")]

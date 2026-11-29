@@ -60,7 +60,7 @@ struct ucn_native {
     ucn_native_status_t stats;
     uint64_t now;
     uint16_t channel_count, command_cursor, event_cursor, sub_cursor;
-    uint8_t running, stepping, dispatching, stopping, stop_applied, dead, in_callback;
+    uint8_t running, stepping, dispatching, stopping, stop_applied, dead, in_callback, had_publish_gates;
     /* EN: Mutually exclusive actor phases share one bounded workspace.
      * ZH: 互斥的Actor阶段共享单份有界工作区，不把副本压入任务栈。 */
     union {
@@ -96,7 +96,8 @@ static bool external_output(const ucn_native_t *n, const void *out, size_t bytes
     return n != NULL && n->magic == MAGIC && out != NULL && !overlap(n, UCN_NATIVE_STORAGE_BYTES, out, bytes) &&
         !overlap(n->lock.context, n->lock.context != NULL ? 1U : 0U, out, bytes) &&
         (n->backend == NULL || (!overlap(n->backend, sizeof(*n->backend), out, bytes) &&
-        !overlap(n->backend_context, n->backend_context_bytes, out, bytes))) &&
+        !overlap(n->backend_context, n->backend_context_bytes, out, bytes) &&
+        !overlap(n->backend->gate_owner.address,n->backend->gate_owner.bytes,out,bytes))) &&
         !overlap(n->lifecycle, n->lifecycle != NULL ? UCN_NATIVE_LIFECYCLE_STORAGE_BYTES : 0U, out, bytes) &&
         !overlap(n->core, ucn_storage_required(), out, bytes);
 }
@@ -149,7 +150,7 @@ static ucn_result_t check_binding(ucn_native_t *n,
     r = enter(n);
     if (r != UCN_OK) { return r; }
     if (n->backend != backend || n->backend_context != backend->context ||
-        n->backend_context_bytes != backend->context_bytes ||
+        n->backend_context_bytes != backend->context_bytes || n->had_publish_gates!=(backend->publish_gate_count!=0U) ||
         n->stepping || n->dispatching || n->in_callback ||
         (require_running && (!n->running || n->stopping))) { return leave(n, UCN_ERR_STATE); }
     return leave(n, UCN_OK);
@@ -231,6 +232,12 @@ static UCN_I_STACK_PHASE void retire_channel(ucn_native_t *n,uint16_t ch,
         ucn_native_scope_t *prior = &n->lifecycle->retired_target[ch][i];
         if (!target_peer(c->targets[i], source) || newer || prior->generation >= scope.generation) { continue; }
         *prior = scope;
+        for(uint16_t g=0;g<n->backend->publish_gate_count;g++) {
+            const ucn_native_publish_gate_t *gate=&n->backend->publish_gates[g];
+            if(gate->service!=c->service_id || !target_peer(gate->target,source)) continue;
+            for(j=0;j<UCN_NATIVE_CAPACITY;j++)
+                if(n->events[j].valid && n->events[j].channel==ch && n->events[j].local) n->events[j].valid=0U;
+        }
         for (j = 0U; j < UCN_NATIVE_CAPACITY; ++j) {
             const command_t *cmd = &n->commands[j];
             uint16_t bit = cmd->unicast ? 0U : i;
@@ -443,7 +450,8 @@ static ucn_result_t init(void *storage, size_t bytes, ucn_node_t *core,
     r = validate_channels(core, backend, cfg, view.local_address);
     if (r != UCN_OK) { return r; }
     memset(n, 0, sizeof(*n)); n->magic = MAGIC; n->core = core; n->backend = backend; n->lock = cfg->lock;
-    if (backend != NULL) { n->backend_context = backend->context; n->backend_context_bytes = backend->context_bytes; }
+    if (backend != NULL) { n->backend_context = backend->context; n->backend_context_bytes = backend->context_bytes;
+        n->had_publish_gates=backend->publish_gate_count!=0U; }
     n->instance = cfg->instance; n->core_view = view; n->channel_count = cfg->channel_count;
     memcpy(n->channels, cfg->channels, cfg->channel_count * sizeof(*cfg->channels));
     for (i = 0U; i < n->channel_count; ++i) {
@@ -456,17 +464,35 @@ static ucn_result_t init(void *storage, size_t bytes, ucn_node_t *core,
 ucn_result_t ucn_native_init(void *storage, size_t bytes, ucn_node_t *core,
     const ucn_native_config_t *cfg, ucn_native_t **out)
 { return init(storage, bytes, core, NULL, cfg, out); }
-ucn_result_t ucn_native_init_backend(void *storage, size_t bytes,
+static UCN_I_STACK_PHASE bool backend_ranges_valid(void *storage, size_t bytes,
     const ucn_native_backend_t *b, const ucn_native_config_t *cfg, ucn_native_t **out)
 {
     if (b == NULL || b->struct_size != sizeof(*b) || b->api_version != UCN_NATIVE_API_VERSION ||
         b->local_view == NULL || b->binding == NULL || b->start == NULL || b->stop == NULL || b->preflight == NULL ||
         b->step == NULL || b->send == NULL || b->poll == NULL || b->validate == NULL ||
         ((b->context == NULL) != (b->context_bytes == 0U)) ||
+        ((b->publish_gates == NULL) != (b->publish_gate_count == 0U)) ||
+        ((b->gate_owner.address == NULL) != (b->gate_owner.bytes == 0U)) ||
+        b->publish_gate_count>UCN_NATIVE_CAPACITY*UCN_NATIVE_TARGETS ||
+        (b->publish_gate_count && (!b->gate_owner.address ||
+            (uintptr_t)b->publish_gates<(uintptr_t)b->gate_owner.address ||
+            b->gate_owner.bytes<b->publish_gate_count*sizeof(*b->publish_gates) ||
+            (uintptr_t)b->publish_gates-(uintptr_t)b->gate_owner.address>
+                b->gate_owner.bytes-b->publish_gate_count*sizeof(*b->publish_gates))) ||
+        overlap(storage,bytes,b->gate_owner.address,b->gate_owner.bytes) ||
+        overlap(out,sizeof(*out),b->gate_owner.address,b->gate_owner.bytes) ||
+        overlap(cfg,sizeof(*cfg),b->gate_owner.address,b->gate_owner.bytes) ||
+        (cfg && overlap(cfg->channels,cfg->channel_count*sizeof(*cfg->channels),b->gate_owner.address,b->gate_owner.bytes)) ||
         overlap(storage, bytes, b, sizeof(*b)) || overlap(out, sizeof(*out), b, sizeof(*b)) ||
         overlap(storage, bytes, b->context, b->context_bytes) || overlap(out, sizeof(*out), b->context, b->context_bytes) ||
         overlap(cfg, sizeof(*cfg), b->context, b->context_bytes) ||
-        (cfg != NULL && overlap(cfg->channels, cfg->channel_count * sizeof(*cfg->channels), b->context, b->context_bytes))) { return UCN_ERR_ARGUMENT; }
+        (cfg != NULL && overlap(cfg->channels, cfg->channel_count * sizeof(*cfg->channels), b->context, b->context_bytes))) { return false; }
+    return true;
+}
+ucn_result_t ucn_native_init_backend(void *storage, size_t bytes,
+    const ucn_native_backend_t *b, const ucn_native_config_t *cfg, ucn_native_t **out)
+{
+    if(!backend_ranges_valid(storage,bytes,b,cfg,out)) return UCN_ERR_ARGUMENT;
     return init(storage, bytes, NULL, b, cfg, out);
 }
 
@@ -511,6 +537,24 @@ static bool handle_valid(ucn_native_t *n, ucn_native_handle_t h, uint8_t kind)
     e = kind == PUB ? &n->pubs[h.slot] : &n->subs[h.slot];
     return e->generation == h.generation;
 }
+static bool publication_allowed(const ucn_native_t *n,uint16_t ch,const ucn_native_target_t *one)
+{
+    const ucn_native_channel_t *c=&n->channels[ch];
+    if(!n->backend || !n->backend->publish_gate_count) return true;
+    for(uint16_t i=0;i<n->backend->publish_gate_count;i++) {
+        const ucn_native_publish_gate_t *g=&n->backend->publish_gates[i];
+        if(g->service!=c->service_id) continue;
+        if(!one && !c->target_count) return false;
+        for(uint16_t j=0;j<c->target_count;j++) {
+            const ucn_native_target_t *t=&c->targets[j];
+            if(one && (one->address!=t->address || one->binding_generation!=t->binding_generation)) continue;
+            if(t->address==g->target.address && t->binding_generation==g->target.binding_generation &&
+                (!n->lifecycle || !g->generation || n->now>=g->until ||
+                 g->generation<=n->lifecycle->retired_target[ch][j].generation)) return false;
+        }
+    }
+    return true;
+}
 static ucn_result_t enqueue(ucn_native_t *n, uint16_t ch, const void *p, size_t bytes, const ucn_native_target_t *target)
 {
     uint16_t i, src = UINT16_MAX, at = UINT16_MAX;
@@ -527,6 +571,7 @@ static ucn_result_t enqueue(ucn_native_t *n, uint16_t ch, const void *p, size_t 
         if (c->sources[i].address == n->core_view.local_address && c->sources[i].binding_generation == n->core_view.local_binding_generation && !n->fenced[ch][i]) { src = i; }
     }
     if (src == UINT16_MAX) { return UCN_ERR_ACCESS; }
+    if (!publication_allowed(n,ch,target)) { return UCN_ERR_ACCESS; }
     for (i = 0U; i < UCN_NATIVE_CAPACITY; ++i) { if (!n->commands[i].valid) { break; } }
     if (i == UCN_NATIVE_CAPACITY) { return UCN_ERR_NO_SPACE; }
     if (target == NULL && recipients(n, ch) != 0U) {
@@ -612,6 +657,8 @@ ucn_result_t ucn_native_start(ucn_native_t *n, uint64_t now)
 {
     ucn_result_t r = enter(n); if (r != UCN_OK) { return r; }
     if (n->running || n->stepping || n->stopping) { return leave(n, UCN_ERR_STATE); }
+    if (n->backend && n->had_publish_gates!=(n->backend->publish_gate_count!=0U)) return leave(n,UCN_ERR_STATE);
+    if (n->had_publish_gates && !n->lifecycle) { return leave(n, UCN_ERR_STATE); }
     n->stepping = 1U; leave(n, UCN_OK);
     r = n->backend != NULL ? n->backend->start(n->backend->context, now) : ucn_start(n->core, now);
     if (enter(n) != UCN_OK) { return UCN_ERR_STATE; }
@@ -775,6 +822,9 @@ ucn_result_t ucn_native_dispatch(ucn_native_t *n, uint64_t now, uint16_t budget,
             uint16_t e = (uint16_t)((n->event_cursor + scan) % UCN_NATIVE_CAPACITY);
             event_t *ev = &n->events[e];
             if (!ev->valid) { continue; }
+            if(ev->local && !publication_allowed(n,ev->channel,NULL)) {
+                ev->valid=0U; ++n->stats.dropped; continue;
+            }
             if (n->channels[ev->channel].queue_policy == UCN_NATIVE_FIFO) {
                 bool blocked = false;
                 uint16_t previous;

@@ -409,6 +409,7 @@ struct Event {
 )]
 struct State<const N: usize> {
     instance: u32,
+    publication_gate: Option<&'static dyn PublicationGate>,
     lifecycle: Option<&'static LifecycleStorage<N>>,
     channels: [Option<Channel>; N],
     pubs: [Entity; N],
@@ -434,6 +435,7 @@ impl<const N: usize> State<N> {
     const fn new() -> Self {
         Self {
             instance: 0,
+            publication_gate: None,
             lifecycle: None,
             channels: [None; N],
             pubs: [Entity::EMPTY; N],
@@ -512,6 +514,14 @@ impl<const N: usize> State<N> {
             .ok_or(Error::Access)?;
         if self.fenced[ch][src] {
             return Err(Error::Access);
+        }
+        if let Some(gate) = self.publication_gate {
+            for dst in target
+                .iter()
+                .chain(c.targets.iter().flatten().filter(|_| target.is_none()))
+            {
+                gate.check(c.service, *dst, self.now)?;
+            }
         }
         let deadline = self
             .now
@@ -1003,7 +1013,20 @@ impl<const N: usize> EndpointHandler for Inbox<N> {
 }
 
 /// Public Core-only backend boundary. No private Security/Persistence Owner calls.
+pub trait PublicationGate {
+    /// Whether this exact directed target belongs to the optional matching policy.
+    fn covers(&self, service: ServiceId, target: Destination) -> bool;
+    /// Check a target before copying any publication or creating a local event.
+    /// # Errors
+    /// An unconfirmed, expired or fenced directed relation denies publication.
+    fn check(&self, service: ServiceId, target: Destination, now: u64) -> Result<()>;
+}
+/// Native backend boundary. Authentication is owned by the backend, never the application.
 pub trait Backend {
+    /// Optional immutable product-side admission view shared with the single-task inbox.
+    fn publication_gate(&self) -> Option<&'static dyn PublicationGate> {
+        None
+    }
     /// Trusted assembly capability, not a per-message authentication flag.
     fn supports(&self, minimum: SecurityMinimum) -> bool {
         minimum == SecurityMinimum::StaticTrusted && self.trusted()
@@ -1259,6 +1282,7 @@ impl<const N: usize, B: Backend + ?Sized + 'static> NativeRoot<N, B> {
         {
             let mut s = inbox.state.borrow_mut();
             s.instance = instance;
+            s.publication_gate = backend.publication_gate();
             s.local = Some(backend.local());
             for (i, c) in channels.iter().enumerate() {
                 s.channels[i] = Some(*c);
@@ -1511,6 +1535,15 @@ impl<const N: usize> NativeMaintenance<'_, N> {
                     continue;
                 }
                 l.retired_target[ch][i] = scope;
+                if s.publication_gate
+                    .is_some_and(|gate| gate.covers(c.service, *configured))
+                {
+                    for event in &mut s.events {
+                        if event.is_some_and(|e| e.channel == ch && e.sample.local) {
+                            *event = None;
+                        }
+                    }
+                }
                 for (j, job) in s.jobs.iter().enumerate() {
                     if let Some(job) = job {
                         let bit = if job.target.is_some() { 0 } else { i };
@@ -1590,7 +1623,7 @@ impl<const N: usize, B: Backend + ?Sized + 'static> NativeRoot<N, B> {
     pub fn start(&mut self, now: u64) -> Result<()> {
         {
             let s = self.inbox.state.borrow();
-            if s.running || s.stopping {
+            if s.running || s.stopping || (s.publication_gate.is_some() && s.lifecycle.is_none()) {
                 return Err(Error::State);
             }
         }

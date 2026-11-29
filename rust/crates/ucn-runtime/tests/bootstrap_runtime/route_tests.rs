@@ -17,7 +17,11 @@ mod data_node;
 #[cfg(feature = "native-routed")]
 mod native;
 
-const DOMAINS: [DomainKey; 7] = [
+const COLD_EVIDENCE_DOMAIN: DomainKey = DomainKey {
+    kind: DomainKind::ProductConfig,
+    id: 0x8004,
+};
+const DOMAINS: [DomainKey; 8] = [
     AUTH,
     BIND,
     BIND_REMOTE,
@@ -34,10 +38,11 @@ const DOMAINS: [DomainKey; 7] = [
         kind: DomainKind::SecurityHighWater,
         id: 3,
     },
+    COLD_EVIDENCE_DOMAIN,
 ];
-type Store<'a> = PersistenceOwner<'a, 7, { flash::BODY }, { flash::SLOT }>;
+type Store<'a> = PersistenceOwner<'a, 8, { flash::BODY }, { flash::SLOT }>;
 struct MeshMedia {
-    slots: [flash::Flash; 7],
+    slots: [flash::Flash; 8],
     pending: usize,
 }
 impl MeshMedia {
@@ -90,7 +95,12 @@ fn with_store(f: impl FnOnce(&mut Store<'_>, &mut MeshMedia)) {
         pending: 0,
     };
     let gate = ProviderGate::new();
-    let entries = DOMAINS.map(|d| ManifestEntry {
+    let mut p = open_mesh_store(&gate, &mut m, 1);
+    f(&mut p, &mut m);
+}
+
+fn open_mesh_store<'a>(gate: &'a ProviderGate, m: &mut MeshMedia, now: u64) -> Store<'a> {
+    let entries = Box::leak(Box::new(DOMAINS.map(|d| ManifestEntry {
         domain: d,
         body_capacity_bytes: 1024,
         slot_capacity_bytes: 1136,
@@ -98,6 +108,8 @@ fn with_store(f: impl FnOnce(&mut Store<'_>, &mut MeshMedia)) {
             AUTHORITY_SCHEMA_ID
         } else if d.kind == DomainKind::IdentityBinding {
             BINDING_SCHEMA_ID
+        } else if d == COLD_EVIDENCE_DOMAIN {
+            0x0608
         } else {
             SESSION_SCHEMA_ID
         },
@@ -105,8 +117,8 @@ fn with_store(f: impl FnOnce(&mut Store<'_>, &mut MeshMedia)) {
         digest_suite: DIGEST_BLAKE2S_128,
         witness_policy: WITNESS_INDEPENDENT_MONOTONIC,
         provider_atomicity_class: ATOMIC_COMMIT_MARKER_16,
-    });
-    let bindings = DOMAINS.map(|d| DomainBinding {
+    })));
+    let bindings = Box::leak(Box::new(DOMAINS.map(|d| DomainBinding {
         domain: d,
         business_owner_instance: if d.kind == DomainKind::IdentityBinding {
             21
@@ -114,30 +126,30 @@ fn with_store(f: impl FnOnce(&mut Store<'_>, &mut MeshMedia)) {
             22
         },
         domain_generation: 1,
-    });
+    })));
     let mut p = Store::uninit();
     p.init(
         &PersistenceConfig {
             runtime_instance: 1,
             owner_instance: 3,
-            required_domain_mask: 127,
+            required_domain_mask: 255,
             manifest: Manifest {
                 protocol_manifest_version: 1,
                 storage_layout_version: 1,
                 composition_feature_bits: 0,
                 profile_id: 1,
-                entries: &entries,
+                entries,
             },
-            bindings: &bindings,
-            provider_gate: &gate,
+            bindings,
+            provider_gate: gate,
         },
-        &m,
+        m,
     )
     .unwrap();
     p.start_recovery().unwrap();
-    pump(&mut p, &mut m, 1);
+    pump(&mut p, m, now);
     assert_eq!(p.lifecycle(), Lifecycle::Ready);
-    f(&mut p, &mut m);
+    p
 }
 fn pump(p: &mut Store<'_>, m: &mut MeshMedia, t: u64) {
     for _ in 0..128 {
@@ -310,6 +322,18 @@ fn activate_at(
     domain: DomainKey,
     now: u64,
 ) -> SessionHandle {
+    activate_at_acl(s, p, m, c, domain, now, None)
+}
+
+fn activate_at_acl(
+    s: &mut SecurityOwner<'_, 4, 8>,
+    p: &mut Store<'_>,
+    m: &mut MeshMedia,
+    c: HandshakeCandidate,
+    domain: DomainKey,
+    now: u64,
+    acl: Option<&'static [AclRule]>,
+) -> SessionHandle {
     let mut crypto = ReauthCrypto {
         expected: c,
         record: None,
@@ -342,6 +366,9 @@ fn activate_at(
             facts,
         )
         .unwrap();
+    if let Some(acl) = acl {
+        s.bind_session_acl(h, acl).unwrap();
+    }
     let ph = p.submit(&r.persistence_request(), now).unwrap();
     s.bind_persistence(h, ph).unwrap();
     pump(p, m, now + 1);
@@ -401,6 +428,21 @@ impl RoutedCounterBank for Counters {
             .find(|v| v.0 == session)
             .ok_or(Error::NotFound)?
             .3)
+    }
+    fn bind_routed_origin_successor(
+        &mut self,
+        previous: SessionHandle,
+        successor: SessionHandle,
+    ) -> Result<()> {
+        if previous == successor
+            || !self.0.iter().any(|v| v.0 == previous)
+            || self.0.iter().any(|v| v.0 == successor)
+        {
+            return Err(Error::State);
+        }
+        self.0
+            .push((successor, Counter(0), Hop(0), OriginCounter(1)));
+        Ok(())
     }
 }
 impl PeerCounterBank for Counters {

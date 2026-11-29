@@ -1,0 +1,16 @@
+{
+  "status": "candidate; optional local persistence only",
+  "domain_kind": 8,
+  "schema_id": 1544,
+  "schema_version": 1,
+  "body_bytes": 368,
+  "ordinary_data_header_added_bytes": 0,
+  "session_record_added_bytes": 0,
+  "golden": {
+    "prepared_header_hex": "4F5243310101100000000000000080010000000000000002000000000000000B505152535455565758595A5B5C5D5E5F606162636465666768696A6B6C6D6E6F909192939495969798999A9B9C9D9E9F00000007000000000000000000000000",
+    "prepared_sha256": "84F50B102E7A418E805E503BB44B8EB223C68475F9873FAD727F5BDE36546FCA",
+    "consumed_transaction_hex": "0102030405060709",
+    "consumed_sha256": "8E493A66F3895CA5C666AFC42A3CA5AE6C98CD30F903D2A13B0A9C50191AD961",
+    "proof_bytes_are_structural_only": true
+  }
+}

@@ -1,0 +1,40 @@
+{
+  "status": "candidate_not_enabled",
+  "version": 1,
+  "byte_order": "big-endian",
+  "carrier": {
+    "plane": "configured_private_control_service_over_existing_authenticated_C1",
+    "outer_roles": "C1/Data/OneWay/BestEffort/Q2",
+    "pilot_protection": "O1/H1",
+    "payload_bytes": 56,
+    "h1_frame_bytes_a0_a1_a2_a3": [99, 101, 103, 105],
+    "ordinary_frame_added_bytes": 0
+  },
+  "fields": [
+    {"name": "version", "offset": 0, "bytes": 1},
+    {"name": "kind", "offset": 1, "bytes": 1},
+    {"name": "data_service", "offset": 2, "bytes": 2},
+    {"name": "schema_id", "offset": 4, "bytes": 4},
+    {"name": "revision", "offset": 8, "bytes": 2},
+    {"name": "payload_bytes", "offset": 10, "bytes": 2},
+    {"name": "session_generation", "offset": 12, "bytes": 4},
+    {"name": "transaction_id", "offset": 16, "bytes": 8},
+    {"name": "type_fingerprint", "offset": 24, "bytes": 32}
+  ],
+  "kind": {"request": 1, "confirm": 2, "reject": 3},
+  "golden_note": "Structural vectors only. The synthetic fingerprint is 00..1f, not a generated schema fingerprint or an authentication tag.",
+  "golden_fields": {
+    "data_service": 4660,
+    "schema_id": 16909060,
+    "revision": 1,
+    "payload_bytes": 4,
+    "session_generation": 7,
+    "transaction_id": 1,
+    "type_fingerprint_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+  },
+  "golden": {
+    "request": "010112340102030400010004000000070000000000000001000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+    "confirm": "010212340102030400010004000000070000000000000001000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+    "reject": "010312340102030400010004000000070000000000000001000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+  }
+}

@@ -150,6 +150,7 @@ static void test_registry_and_aad(void)
     size_t aad_bytes = 0U;
 
     assert(ucn_i_protocol_opcode_valid(UCN_I_OPCODE_CLUSTER_TUNNEL));
+    assert(ucn_i_protocol_opcode_valid(UINT16_C(0x001B)));
     assert(!ucn_i_protocol_opcode_valid(0U));
     assert(!ucn_i_protocol_opcode_valid(0x0A01U));
     assert(ucn_i_protocol_opcode_domain(UCN_I_OPCODE_TIME_SYNC,
@@ -188,6 +189,28 @@ static void test_registry_and_aad(void)
     assert(aad[46] == 0x06U && aad[47] == 0x01U);
     assert(aad[48] == 0U && aad[49] == 0U && aad[50] == 0U &&
            aad[51] == 2U);
+}
+
+static void test_restart_wake_is_direct_bound_control(void)
+{
+    ucn_i_c0_frame_t frame={0}, decoded={0};
+    ucn_i_protocol_opcode_support_t support=0U;
+    uint8_t wire[64];
+    size_t bytes=0U;
+    frame.transaction_id=1U; frame.realm_id=1U;
+    frame.source_address=9U; frame.destination_address=8U;
+    frame.source_binding_generation=7U; frame.destination_binding_generation=6U;
+    frame.opcode=UINT16_C(0x001B); frame.hop_limit=1U;
+    frame.traffic_class=UCN_TRAFFIC_Q2; frame.delivery_guarantee=UCN_DELIVERY_BEST_EFFORT;
+    frame.interaction_role=UCN_INTERACTION_REQUEST; frame.payload_kind=UCN_I_PAYLOAD_CONTROL;
+    assert(ucn_i_protocol_opcode_support(frame.opcode,&support)==UCN_OK);
+    assert(support==UCN_I_OPCODE_SUPPORT_REGISTERED);
+    assert(ucn_i_c0_encode(&frame,2U,UCN_I_CONTROL_H0,wire,sizeof(wire),&bytes)==UCN_OK);
+    assert(ucn_i_c0_decode(wire,bytes,2U,UCN_I_CONTROL_H0,&decoded)==UCN_OK);
+    wire[2]=2U;
+    assert(ucn_i_c0_decode(wire,bytes,2U,UCN_I_CONTROL_H0,&decoded)!=UCN_OK);
+    frame.destination_address=frame.source_address;
+    assert(ucn_i_c0_encode(&frame,2U,UCN_I_CONTROL_H0,wire,sizeof(wire),&bytes)!=UCN_OK);
 }
 
 static void test_tag_aliases_are_zero_write(void)
@@ -337,6 +360,7 @@ int main(void)
     test_raw_to_typed_uses_shared_golden();
     test_negative_is_zero_write();
     test_registry_and_aad();
+    test_restart_wake_is_direct_bound_control();
     test_tag_aliases_are_zero_write();
     test_opcode_support_and_diagnostic_echo();
     test_parent_publication_exact_body();

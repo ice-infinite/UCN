@@ -10,8 +10,31 @@ typedef ucn_result_t (*ucn_i_native_reauth_sign_fn)(void *, const uint8_t[16],
     const uint8_t[UCN_I_NATIVE_REAUTH_MESSAGE_BYTES], uint8_t[64], uint8_t *);
 typedef ucn_result_t (*ucn_i_native_reauth_verify_fn)(void *, const uint8_t[16],
     const uint8_t[UCN_I_NATIVE_REAUTH_MESSAGE_BYTES], const uint8_t *, uint8_t);
+typedef struct ucn_i_native_reauth_ports {
+    ucn_i_adapter_t *adapter;
+    ucn_i_security_owner_t *security;
+    ucn_persistence_owner_t *persistence;
+    ucn_i_callback_gate_t *callback_gate;
+    uint64_t session_domain_id;
+    uint32_t realm_id,physical_peer,link_generation;
+    uint16_t link_index;
+    uint8_t address_width;
+} ucn_i_native_reauth_ports_t;
+typedef struct ucn_i_native_reauth_silent_config {
+    ucn_i_native_reauth_ports_t ports;
+    ucn_i_security_binding_t pair[2]; /* [fixed initiator, fixed responder] */
+    ucn_i_security_handle_t predecessor; /* absent only on restarted side */
+    ucn_result_t (*parents_current)(void *,uint64_t,ucn_i_native_join_current_t *);
+    ucn_result_t (*fresh)(void *,uint64_t *);
+    ucn_result_t (*wake_sign)(void *,const uint8_t[16],const uint8_t *,size_t,uint8_t[64],uint8_t *);
+    ucn_result_t (*wake_verify)(void *,const uint8_t[16],const uint8_t *,size_t,const uint8_t *,uint8_t);
+    uint64_t listen_until_us, wake_rate_limit_us;
+    uint16_t authority_owner_instance, identity_persistence_owner_instance;
+    uint8_t restarted;
+} ucn_i_native_reauth_silent_config_t;
 typedef struct ucn_i_native_reauth_config {
     ucn_i_native_join_t *parents; /* Original handed-off root; never reconstructed. */
+    const ucn_i_native_reauth_silent_config_t *silent;
     void *product_context;
     ucn_i_native_reauth_sign_fn sign;
     ucn_i_native_reauth_verify_fn verify;
@@ -30,6 +53,7 @@ typedef struct ucn_i_native_reauth_config {
 typedef struct ucn_i_native_reauth {
     uint32_t magic, operation_id;
     ucn_i_native_reauth_config_t config;
+    ucn_i_native_reauth_ports_t ports;
     const ucn_i_native_reauth_config_t *configuration_source;
     uint64_t started_us, now_us, deadline_us, retry_at_us;
     uint8_t phase, stopped, failed, active, work, proof_consumed, handed_off;
@@ -37,11 +61,14 @@ typedef struct ucn_i_native_reauth {
     uint8_t rx_stage, rx_bitmap, rx_count, peer_observed;
     uint16_t attempts, tx_bytes, rx_bytes;
     uint16_t callbacks_remaining;
-    uint64_t rx_transaction;
+    uint64_t rx_transaction, wake_until_us, wake_next_us, wake_nonce;
+    uint8_t fresh_verified,fence_confirmed,predecessor_retired;
     ucn_driver_token_t tx_token;
     ucn_i_adapter_tx_view_t tx_view;
     ucn_i_callback_claim_t claim;
     ucn_i_native_join_current_t current;
+    ucn_i_identity_authority_view_t frozen_authority;
+    ucn_i_identity_binding_view_t frozen_local,frozen_peer;
     ucn_i_security_candidate_t previous, candidate;
     ucn_i_security_durability_base_t base;
     ucn_i_security_handle_t session;
@@ -50,6 +77,7 @@ typedef struct ucn_i_native_reauth {
     const ucn_i_security_acl_rule_t *session_acl;
     uint16_t session_acl_count;
     ucn_i_peer_reauth_record_t record, incoming;
+    ucn_i_peer_restart_wake_t incoming_wake;
     uint8_t challenge_proof[64], response_proof[64];
     uint8_t tx_logical[273], rx_logical[273];
     uint8_t tx_frame[UCN_ADAPTER_FRAME_BYTES];
@@ -83,6 +111,10 @@ typedef struct ucn_i_native_reauth {
 } ucn_i_native_reauth_t;
 
 ucn_result_t ucn_i_native_reauth_init(ucn_i_native_reauth_t *, const ucn_i_native_reauth_config_t *, uint64_t);
+ucn_result_t ucn_i_native_reauth_init_silent(ucn_i_native_reauth_t *,const ucn_i_native_reauth_config_t *,uint64_t);
+ucn_result_t ucn_i_native_reauth_silent_fence_ready(ucn_i_native_reauth_t *,ucn_i_security_handle_t,uint64_t);
+ucn_result_t ucn_i_native_reauth_silent_fence_confirm(ucn_i_native_reauth_t *,ucn_i_security_handle_t,uint64_t);
+bool ucn_i_native_reauth_output_safe(const ucn_i_native_reauth_t *,const void *,size_t);
 ucn_result_t ucn_i_native_reauth_receive_claimed(ucn_i_native_reauth_t *, const ucn_i_adapter_rx_view_t *, uint64_t);
 ucn_result_t ucn_i_native_reauth_drive_one(ucn_i_native_reauth_t *, uint64_t);
 ucn_result_t ucn_i_native_reauth_retire_one(ucn_i_native_reauth_t *, uint64_t);
@@ -91,6 +123,7 @@ ucn_result_t ucn_i_native_reauth_finish_durability(ucn_i_native_reauth_t *, uint
  * its last ACCEPT physical token retired. Keeps its frozen reply cache alive. */
 ucn_result_t ucn_i_native_reauth_session_current(ucn_i_native_reauth_t *, uint64_t, ucn_i_native_join_current_t *);
 ucn_result_t ucn_i_native_reauth_bindings_current(ucn_i_native_reauth_t *, uint64_t, ucn_i_native_join_current_t *);
+ucn_result_t ucn_i_native_reauth_silent_bindings_current(ucn_i_native_reauth_t *,uint64_t,ucn_i_native_join_current_t *);
 /* Trusted outer Coordinator calls only after actual authenticated current
  * Capability admission proves the peer observed this successor. Transfers an
  * established ACTIVE Session without fencing it; own TX/IO must truly drain. */
