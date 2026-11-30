@@ -1879,7 +1879,7 @@ static ucn_v6_result_t write_join_durable_receipt_canonical(
     size_t output_capacity,
     size_t *output_length)
 {
-    uint8_t canonical[UCN_V6_BOOTSTRAP_CANONICAL_BYTES];
+    uint8_t canonical[UCN_V6_BOOTSTRAP_CANONICAL_BYTES] = {0U};
     size_t canonical_length = 0U;
     ucn_v6_result_t result;
 
@@ -4047,7 +4047,7 @@ ucn_v6_result_t ucn_v6_security_resolve_ingress_peer(
     const ucn_v6_frame_t *frame,
     ucn_v6_principal_t *peer_principal)
 {
-    ucn_v6_principal_t resolved;
+    ucn_v6_principal_t resolved = {{0U}};
     size_t index;
     bool matched = false;
     if (!manager_storage_is_valid(manager) || manager->faulted ||
