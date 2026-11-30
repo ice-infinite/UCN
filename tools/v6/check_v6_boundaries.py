@@ -14,8 +14,7 @@ def main() -> int:
     args = parser.parse_args()
     root = args.root.resolve()
     errors: list[str] = []
-    runtime_files = sorted((root / "src" / "v6").rglob("*.c"))
-    runtime_files.extend(sorted((root / "src" / "core").rglob("*.c")))
+    runtime_files = sorted((root / "src" / "core").rglob("*.c"))
     for directory in (
         "wire", "adapter", "runtime", "persistence", "security",
         "admission", "capability", "routing", "transport", "service", "realtime",
@@ -28,7 +27,7 @@ def main() -> int:
 
     heap_pattern = re.compile(r"\b(malloc|calloc|realloc|free|alloca)\s*\(")
     old_include = re.compile(
-        r"#\s*include\s*[<\"]ucn/(?!v6/|"
+        r"#\s*include\s*[<\"]ucn/(?!ucn\.h[>\"]|"
         r"ucn_(?:simplified|types|config|driver|product|core|persistence|native|native_backend)\.h[>\"])")
     for path in runtime_files + public_files:
         text = path.read_text(encoding="utf-8")
@@ -44,15 +43,9 @@ def main() -> int:
         path.read_text(encoding="utf-8")
         for path in runtime_files + public_files
     )
-    removed_realtime_surface = (
-        "UCN_V6_PROTOCOL_OPCODE_TIME_FOLLOW_UP",
-        "UCN_V6_TIME_SYNC_SAMPLE_BYTES",
-        "ucn_v6_time_sync_sample_t",
-        "ucn_v6_realtime_ingest_sample",
-    )
-    for token in removed_realtime_surface:
-        if token in active_surface:
-            errors.append(f"removed Realtime surface remains: {token}")
+    old_api = re.search(r"\b(?:ucn_v6_|UCN_V6_)\w+", active_surface)
+    if old_api:
+        errors.append(f"pre-simplification v6 API remains: {old_api.group()}")
 
     cluster_text = "\n".join(
         path.read_text(encoding="utf-8")
@@ -64,19 +57,15 @@ def main() -> int:
         for path in runtime_files + public_files
         if "realtime" in path.name
     )
-    if re.search(r"ucn_v6_realtime", cluster_text):
+    if re.search(r"ucn_i_realtime", cluster_text):
         errors.append("Cluster depends on Realtime")
-    if re.search(r"ucn_v6_cluster", realtime_text):
+    if re.search(r"ucn_i_cluster", realtime_text):
         errors.append("Realtime depends on Cluster")
 
     cmake = (root / "CMakeLists.txt").read_text(encoding="utf-8")
     required_targets = (
         "ucn_common", "ucn_coordinator", "ucn_wire", "ucn_adapter",
-        "ucn_kernel", "ucn_simplified", "ucn_persistence", "ucn_v6_config", "ucn_v6_identity", "ucn_v6_wire",
-        "ucn_v6_message", "ucn_v6_owner", "ucn_v6_security",
-        "ucn_v6_capability", "ucn_v6_route", "ucn_v6_qos",
-        "ucn_v6_transfer", "ucn_v6_realtime", "ucn_v6_cluster",
-        "ucn_v6_adapter", "ucn_v6_runtime",
+        "ucn_kernel", "ucn_simplified", "ucn_persistence", "ucn_native",
     )
     for target in required_targets:
         if f"add_library({target} " not in cmake:
@@ -97,7 +86,7 @@ def main() -> int:
 
     legacy_paths: list[Path] = []
     allowed_source_roots = (
-        root / "src" / "v6", root / "src" / "core",
+        root / "src" / "core",
         root / "src" / "internal", root / "src" / "wire",
         root / "src" / "adapter", root / "src" / "runtime",
         root / "src" / "persistence", root / "src" / "security",
@@ -112,15 +101,13 @@ def main() -> int:
         if path.is_file() and not any(base in path.parents for base in allowed_source_roots):
             legacy_paths.append(path)
     for path in (root / "include" / "ucn").rglob("*"):
-        if (path.is_file() and path.name not in (
+        if (path.is_file() and (path.parent != root / "include" / "ucn" or path.name not in (
                 "ucn.h", "ucn_simplified.h", "ucn_types.h",
                 "ucn_config.h", "ucn_driver.h",
-                "ucn_product.h", "ucn_core.h", "ucn_persistence.h", "ucn_native.h", "ucn_native_backend.h", "ucn.hpp") and
-                (root / "include" / "ucn" / "v6") not in path.parents):
+                "ucn_product.h", "ucn_core.h", "ucn_persistence.h", "ucn_native.h", "ucn_native_backend.h", "ucn.hpp"))):
             legacy_paths.append(path)
     for path in (root / "tests").rglob("*"):
         if (path.is_file() and
-                (root / "tests" / "v6") not in path.parents and
                 (root / "tests" / "simplified") not in path.parents):
             legacy_paths.append(path)
     for path in (root / "tools").rglob("*"):
@@ -133,23 +120,8 @@ def main() -> int:
     umbrella = (root / "include" / "ucn" / "ucn.h")
     if not umbrella.is_file():
         errors.append("v6 public umbrella header is missing")
-    elif re.search(r'#\s*include\s*[<\"]ucn/(?!v6/|ucn\.h[>\"]|'
-                   r'ucn_(?:simplified|types|config|driver|product|core)\.h[>\"])',
-                   umbrella.read_text(encoding="utf-8")):
-        errors.append("public umbrella includes a legacy header")
-
-    required_bearer_files = (
-        "src/v6/adapter/ucn_v6_uart.c",
-        "src/v6/adapter/ucn_v6_wifi.c",
-        "src/v6/adapter/ucn_v6_can.c",
-        "src/v6/adapter/ucn_v6_usb.c",
-        "src/v6/ports/ucn_v6_freertos.c",
-        "src/v6/runtime/ucn_v6_runtime.c",
-        "include/ucn/v6/ucn_v6_runtime.h",
-    )
-    for relative in required_bearer_files:
-        if not (root / relative).is_file():
-            errors.append(f"missing isolated adapter/port file {relative}")
+    elif '#include "ucn/ucn_simplified.h"' not in umbrella.read_text(encoding="utf-8"):
+        errors.append("public umbrella does not select the simplified API")
 
     if errors:
         for error in errors:

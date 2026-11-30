@@ -151,8 +151,9 @@ def main() -> int:
         is_native_routed = archive.name in ("libucn_native_routed.a", "ucn_native_routed.lib")
         native_leaf = NATIVE_LEAF_PREFIXES.get(archive.name)
         is_native_product_boot = archive.name in NATIVE_PRODUCT_BOOT
-        is_v6_module = (archive.name.startswith("libucn_v6_") or
-                        archive.name.startswith("ucn_v6_"))
+        if archive.name.startswith(("libucn_v6_", "ucn_v6_")):
+            errors.append(f"pre-simplification v6 archive remains: {archive.name}")
+            continue
         is_simplified_common = archive.name in (
             "libucn_common.a", "ucn_common.lib",
             "libucn_coordinator.a", "ucn_coordinator.lib",
@@ -192,7 +193,7 @@ def main() -> int:
             "libucn_v6s_composition.a", "ucn_v6s_composition.lib")
         is_simplified_composition = archive.name in (
             "libucn_v6s_composition.a", "ucn_v6s_composition.lib")
-        if not (is_native or is_native_session or is_native_routed or native_leaf or is_native_product_boot or is_v6_module or is_simplified_common or is_simplified_kernel
+        if not (is_native or is_native_session or is_native_routed or native_leaf or is_native_product_boot or is_simplified_common or is_simplified_kernel
                 or is_simplified_persistence or is_simplified_scaffold
                 or is_simplified_private_module):
             errors.append(f"legacy archive name: {archive.name}")
@@ -233,8 +234,6 @@ def main() -> int:
                                symbol.startswith(("ucn_i_native_route_control_", "ucn_i_native_dynamic_")) or
                                (dynamic and symbol in NATIVE_MATCH_PRIVATE | ROUTED_REAUTH_PRIVATE |
                                 ROUTED_SILENT_PRIVATE))
-                elif is_v6_module:
-                    allowed = symbol.startswith("ucn_v6_")
                 elif is_simplified_persistence:
                     allowed = (symbol.startswith("ucn_persistence_") or
                                symbol.startswith("ucn_persist_") or
@@ -302,8 +301,6 @@ def main() -> int:
                     allowed = symbol in SIMPLIFIED_PUBLIC
                 elif is_native_routed:
                     allowed = symbol.startswith("ucn_i_") or symbol in NATIVE_BACKEND_PUBLIC | NATIVE_BACKEND_PRIVATE
-                elif is_v6_module:
-                    allowed = symbol.startswith("ucn_v6_")
                 elif is_simplified_persistence:
                     allowed = ((is_persistence_adapter and
                                 symbol.startswith("ucn_i_")) or

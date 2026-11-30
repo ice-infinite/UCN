@@ -29,12 +29,10 @@ def main() -> int:
     output = Path(args.output).resolve()
     public_root = root / "include" / "ucn"
     headers = sorted(public_root.glob("*.h"))
-    headers.extend(sorted((public_root / "v6").rglob("*.h")))
     lines = [
         "# 公共函数签名索引",
         "",
-        "> 由 `tools/v6/generate_v6_api_index.py` 从当前简化版顶层公共头和仍保留的",
-        "> `include/ucn/v6/**` 迁移输入机械生成；不要手工编辑。",
+        "> 由 `tools/v6/generate_v6_api_index.py` 从简化版 `include/ucn/*.h` 机械生成；不要手工编辑。",
         "",
         "每一项保留完整参数声明，用于快速定位调用入口。语义和前置条件仍以对应头文件注释",
         "与官方模块文档为准。",

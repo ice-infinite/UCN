@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prove that removed v5 CMake options and targets are not recognized."""
+"""Prove that removed v5 and full-v6 targets do not enter a production build."""
 
 from __future__ import annotations
 
@@ -19,6 +19,7 @@ REMOVED_OPTIONS = (
     "UCN_BUILD_CLUSTER_HANDOVER_EXPERIMENTAL",
     "UCN_BUILD_CLUSTER_REKEY_EXPERIMENTAL",
     "UCN_FEATURE_SERVICE",
+    "UCN_USER_CONFIG_HEADER",
 )
 
 REMOVED_TARGETS = (
@@ -102,8 +103,12 @@ def main() -> int:
         if target in target_names:
             print(f"V6_CMAKE_SURFACE_ERROR removed target remains: {target}")
             return 1
-    if "ucn_v6_wire" not in target_names or "ucn_v6_security" not in target_names:
-        print("V6_CMAKE_SURFACE_ERROR required v6 targets are absent")
+    old = sorted(name for name in target_names if name.startswith("ucn_v6_"))
+    if old:
+        print(f"V6_CMAKE_SURFACE_ERROR full-v6 targets remain: {', '.join(old)}")
+        return 1
+    if not {"ucn_wire", "ucn_simplified"} <= target_names:
+        print("V6_CMAKE_SURFACE_ERROR required simplified targets are absent")
         return 1
 
     print(

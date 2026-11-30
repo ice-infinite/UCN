@@ -36,6 +36,14 @@ foreach(header ucn_simplified.h ucn_types.h ucn_config.h ucn_driver.h ucn_produc
         message(FATAL_ERROR "missing simplified public header: ${header}")
     endif()
 endforeach()
+if(EXISTS "${install_dir}/include/ucn/v6")
+    message(FATAL_ERROR "pre-simplification v6 headers leaked into the simplified SDK")
+endif()
+file(GLOB_RECURSE old_archives "${install_dir}/*ucn_v6_*.a"
+    "${install_dir}/*ucn_v6_*.lib")
+if(old_archives)
+    message(FATAL_ERROR "pre-simplification v6 archives leaked into the simplified SDK: ${old_archives}")
+endif()
 file(GLOB_RECURSE forbidden
     "${install_dir}/*ucn_common*" "${install_dir}/*ucn_coordinator*"
     "${install_dir}/*ucn_wire.*" "${install_dir}/*ucn_adapter.*"

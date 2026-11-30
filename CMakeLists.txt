@@ -20,7 +20,7 @@ endif()
 option(UCN_FEATURE_REALTIME "Build the optional v6 Realtime module" ON)
 option(UCN_FEATURE_GROUP "Build the optional simplified Group module" ON)
 option(UCN_FEATURE_CLUSTER "Build the optional v6 Cluster module" ON)
-option(UCN_FEATURE_ADAPTER "Build v6 Adapter, bearer, RTOS, and reference ports" ON)
+option(UCN_FEATURE_ADAPTER "Enable the Adapter capability in the simplified composition model" ON)
 option(UCN_FEATURE_PERSISTENCE
     "Build the optional simplified Persistence Foundation" OFF)
 if(UCN_FEATURE_NATIVE_DYNAMIC AND NOT UCN_FEATURE_PERSISTENCE)
@@ -31,10 +31,8 @@ option(UCN_VERIFY_IMPL02_SIGNED_CANDIDATE
     OFF)
 set(UCN_PROFILE "FULL" CACHE STRING "UCN v6 resource profile: NANO, LITE, or FULL")
 set_property(CACHE UCN_PROFILE PROPERTY STRINGS NANO LITE FULL)
-set(UCN_USER_CONFIG_HEADER "" CACHE STRING
-    "Optional product configuration header included before v6 defaults")
 set(UCN_USER_CONFIG_INCLUDE_DIR "" CACHE PATH
-    "Include directory containing UCN_USER_CONFIG_HEADER")
+    "Include directory for optional product configuration")
 set(UCN_ASCII_STAGING_ROOT "" CACHE PATH
     "Explicit ASCII-only root for Windows package-consumer link gates")
 
@@ -423,71 +421,7 @@ if(UCN_FEATURE_PERSISTENCE)
     target_link_libraries(ucn_simplified PUBLIC ucn_persistence)
 endif()
 
-add_library(ucn_v6_config STATIC src/v6/config/ucn_v6_config.c)
-ucn_target_defaults(ucn_v6_config)
-target_compile_definitions(ucn_v6_config PUBLIC
-    UCN_V6_PROFILE=${UCN_PROFILE_VALUE}
-    UCN_V6_FEATURE_REALTIME_ENABLED=${UCN_FEATURE_REALTIME_VALUE}
-    UCN_V6_FEATURE_CLUSTER_ENABLED=${UCN_FEATURE_CLUSTER_VALUE}
-    UCN_V6_FEATURE_ADAPTER_ENABLED=${UCN_FEATURE_ADAPTER_VALUE})
-if(UCN_USER_CONFIG_HEADER)
-    target_compile_definitions(ucn_v6_config PUBLIC
-        "UCN_V6_USER_CONFIG_HEADER=\"${UCN_USER_CONFIG_HEADER}\"")
-endif()
-
-add_library(ucn_v6_identity STATIC
-    src/v6/identity/ucn_v6_identity.c
-    src/v6/identity/ucn_v6_bootstrap.c)
-ucn_target_defaults(ucn_v6_identity)
-target_link_libraries(ucn_v6_identity PUBLIC ucn_v6_config)
-
-add_library(ucn_v6_wire STATIC src/v6/wire/ucn_v6_wire.c)
-ucn_target_defaults(ucn_v6_wire)
-target_link_libraries(ucn_v6_wire PUBLIC ucn_v6_identity)
-
-add_library(ucn_v6_message STATIC src/v6/message/ucn_v6_message.c)
-ucn_target_defaults(ucn_v6_message)
-target_link_libraries(ucn_v6_message PUBLIC ucn_v6_wire)
-
-add_library(ucn_v6_owner STATIC src/v6/owner/ucn_v6_owner.c)
-ucn_target_defaults(ucn_v6_owner)
-target_link_libraries(ucn_v6_owner PUBLIC ucn_v6_config)
-
-add_library(ucn_v6_security STATIC src/v6/security/ucn_v6_security.c)
-ucn_target_defaults(ucn_v6_security)
-target_link_libraries(ucn_v6_security PUBLIC
-    ucn_v6_config ucn_v6_identity ucn_v6_wire ucn_v6_owner)
-
-add_library(ucn_v6_capability STATIC src/v6/capability/ucn_v6_capability.c)
-ucn_target_defaults(ucn_v6_capability)
-target_link_libraries(ucn_v6_capability PUBLIC
-    ucn_v6_config ucn_v6_wire ucn_v6_security)
-
-add_library(ucn_v6_route STATIC src/v6/route/ucn_v6_route.c)
-ucn_target_defaults(ucn_v6_route)
-target_link_libraries(ucn_v6_route PUBLIC
-    ucn_v6_config ucn_v6_identity ucn_v6_capability)
-
-add_library(ucn_v6_qos STATIC
-    src/v6/qos/ucn_v6_metric.c
-    src/v6/qos/ucn_v6_qos.c)
-ucn_target_defaults(ucn_v6_qos)
-target_link_libraries(ucn_v6_qos PUBLIC
-    ucn_v6_config ucn_v6_message ucn_v6_security ucn_v6_route)
-
-add_library(ucn_v6_transfer STATIC
-    src/v6/transfer/ucn_v6_transfer_codec.c
-    src/v6/transfer/ucn_v6_transfer.c)
-ucn_target_defaults(ucn_v6_transfer)
-target_link_libraries(ucn_v6_transfer PUBLIC
-    ucn_v6_config ucn_v6_message ucn_v6_security ucn_v6_capability
-    ucn_v6_route ucn_v6_qos)
-
-set(UCN_EXPORT_TARGETS
-    ucn_simplified
-    ucn_v6_config ucn_v6_identity ucn_v6_wire ucn_v6_message ucn_v6_owner
-    ucn_v6_security ucn_v6_capability ucn_v6_route ucn_v6_qos
-    ucn_v6_transfer)
+set(UCN_EXPORT_TARGETS ucn_simplified)
 if(UCN_FEATURE_PERSISTENCE)
     list(APPEND UCN_EXPORT_TARGETS ucn_persistence)
 endif()
@@ -570,53 +504,6 @@ if(UCN_FEATURE_NATIVE)
     install(FILES include/ucn/ucn.hpp DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/ucn)
 endif()
 
-if(UCN_FEATURE_REALTIME)
-    add_library(ucn_v6_realtime STATIC src/v6/realtime/ucn_v6_realtime.c)
-    ucn_target_defaults(ucn_v6_realtime)
-    target_link_libraries(ucn_v6_realtime PUBLIC
-        ucn_v6_config ucn_v6_wire ucn_v6_security ucn_v6_capability
-        ucn_v6_route)
-    list(APPEND UCN_EXPORT_TARGETS ucn_v6_realtime)
-endif()
-
-if(UCN_FEATURE_CLUSTER)
-    add_library(ucn_v6_cluster STATIC src/v6/cluster/ucn_v6_cluster.c)
-    ucn_target_defaults(ucn_v6_cluster)
-    target_link_libraries(ucn_v6_cluster PUBLIC
-        ucn_v6_config ucn_v6_wire ucn_v6_security ucn_v6_capability
-        ucn_v6_route ucn_v6_transfer)
-    list(APPEND UCN_EXPORT_TARGETS ucn_v6_cluster)
-endif()
-
-if(UCN_FEATURE_ADAPTER)
-    add_library(ucn_v6_adapter STATIC
-        src/v6/adapter/ucn_v6_adapter.c
-        src/v6/adapter/ucn_v6_uart.c
-        src/v6/adapter/ucn_v6_wifi.c
-        src/v6/adapter/ucn_v6_can.c
-        src/v6/adapter/ucn_v6_usb.c
-        src/v6/ports/ucn_v6_freertos.c
-        src/v6/reference/esp32s3/ucn_v6_esp32s3.c)
-    ucn_target_defaults(ucn_v6_adapter)
-    target_link_libraries(ucn_v6_adapter PUBLIC
-        ucn_v6_config ucn_v6_wire ucn_v6_owner)
-    list(APPEND UCN_EXPORT_TARGETS ucn_v6_adapter)
-
-    add_library(ucn_v6_runtime STATIC
-        src/v6/runtime/ucn_v6_runtime.c)
-    ucn_target_defaults(ucn_v6_runtime)
-    target_link_libraries(ucn_v6_runtime PUBLIC
-        ucn_v6_adapter ucn_v6_identity ucn_v6_security
-        ucn_v6_capability ucn_v6_route ucn_v6_qos ucn_v6_transfer)
-    if(UCN_FEATURE_REALTIME)
-        target_link_libraries(ucn_v6_runtime PUBLIC ucn_v6_realtime)
-    endif()
-    if(UCN_FEATURE_CLUSTER)
-        target_link_libraries(ucn_v6_runtime PUBLIC ucn_v6_cluster)
-    endif()
-    list(APPEND UCN_EXPORT_TARGETS ucn_v6_runtime)
-endif()
-
 # GCC emits one deterministic .su record per compiled production source.  The
 # gate is deliberately attached only to library targets: test fixtures may
 # place many independent opaque-storage objects on their Host stack, while
@@ -684,23 +571,6 @@ if(UCN_BUILD_TESTS AND CMAKE_C_COMPILER_ID STREQUAL "GNU")
         -fstack-usage -fcallgraph-info=su)
 endif()
 
-add_library(ucn INTERFACE)
-add_library(UCN::ucn ALIAS ucn)
-target_link_libraries(ucn INTERFACE
-    ucn_v6_config ucn_v6_identity ucn_v6_wire ucn_v6_message ucn_v6_owner
-    ucn_v6_security ucn_v6_capability ucn_v6_route ucn_v6_qos
-    ucn_v6_transfer)
-if(UCN_FEATURE_REALTIME)
-    target_link_libraries(ucn INTERFACE ucn_v6_realtime)
-endif()
-if(UCN_FEATURE_CLUSTER)
-    target_link_libraries(ucn INTERFACE ucn_v6_cluster)
-endif()
-if(UCN_FEATURE_ADAPTER)
-    target_link_libraries(ucn INTERFACE ucn_v6_adapter ucn_v6_runtime)
-endif()
-list(APPEND UCN_EXPORT_TARGETS ucn)
-
 install(TARGETS ${UCN_EXPORT_TARGETS}
     EXPORT UCNTargets
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
@@ -719,42 +589,7 @@ if(UCN_FEATURE_PERSISTENCE)
     install(FILES include/ucn/ucn_persistence.h
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/ucn)
 endif()
-set(UCN_V6_BASE_PUBLIC_HEADERS
-    include/ucn/v6/ucn_v6_bootstrap.h
-    include/ucn/v6/ucn_v6_capability.h
-    include/ucn/v6/ucn_v6_config.h
-    include/ucn/v6/ucn_v6_identity.h
-    include/ucn/v6/ucn_v6_message.h
-    include/ucn/v6/ucn_v6_owner.h
-    include/ucn/v6/ucn_v6_qos.h
-    include/ucn/v6/ucn_v6_route.h
-    include/ucn/v6/ucn_v6_security.h
-    include/ucn/v6/ucn_v6_transfer.h
-    include/ucn/v6/ucn_v6_types.h
-    include/ucn/v6/ucn_v6_wire.h)
-install(FILES ${UCN_V6_BASE_PUBLIC_HEADERS}
-    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/ucn/v6)
-if(UCN_FEATURE_REALTIME)
-    install(FILES include/ucn/v6/ucn_v6_realtime.h
-        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/ucn/v6)
-endif()
-if(UCN_FEATURE_CLUSTER)
-    install(FILES include/ucn/v6/ucn_v6_cluster.h
-        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/ucn/v6)
-endif()
-if(UCN_FEATURE_ADAPTER)
-    install(FILES
-        include/ucn/v6/ucn_v6_adapter.h
-        include/ucn/v6/ucn_v6_runtime.h
-        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/ucn/v6)
-    install(DIRECTORY
-        include/ucn/v6/adapters
-        include/ucn/v6/ports
-        include/ucn/v6/reference
-        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/ucn/v6)
-endif()
 install(EXPORT UCNTargets
-    FILE UCNTargets.cmake
     NAMESPACE UCN::
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/UCN)
 configure_package_config_file(
@@ -934,10 +769,6 @@ if(UCN_BUILD_TESTS)
             --root ${CMAKE_CURRENT_SOURCE_DIR}
             --output ${CMAKE_CURRENT_SOURCE_DIR}/docs/源码阅读指南/06-公共函数签名索引.md
             --check)
-    add_test(NAME v6_init_overlap_guard_gate
-        COMMAND ${Python3_EXECUTABLE}
-            ${CMAKE_CURRENT_SOURCE_DIR}/tools/v6/check_v6_init_overlap_guards.py
-            --root ${CMAKE_CURRENT_SOURCE_DIR})
     add_test(NAME v6s_call_stack_checker_selftest
         COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/v6/test_v6_call_stack.py)
@@ -950,11 +781,6 @@ if(UCN_BUILD_TESTS)
     # Sanitizer redzones are not the production task-stack ABI. Measure those
     # unchanged limits in the separate non-instrumented configuration instead.
     if(CMAKE_C_COMPILER_ID STREQUAL "GNU" AND NOT CMAKE_C_FLAGS MATCHES "-fsanitize=")
-        add_test(NAME v6_stack_usage_gate
-            COMMAND ${Python3_EXECUTABLE}
-                ${CMAKE_CURRENT_SOURCE_DIR}/tools/v6/check_v6_stack_usage.py
-                --build-dir ${CMAKE_CURRENT_BINARY_DIR}
-                --limit-bytes 3072)
         if(TARGET ucn_native)
             add_test(NAME ucn_native_session_stack_gate
                 COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/v6/check_v6_stack_usage.py
@@ -1104,8 +930,6 @@ if(UCN_BUILD_TESTS)
             --work ${CMAKE_CURRENT_BINARY_DIR}/v6-removed-cmake-gate
             --generator ${CMAKE_GENERATOR})
 
-    ucn_add_test(ucn_v6_config_contract_tests
-        tests/v6/test_v6_config_contract.c ucn_v6_config)
     ucn_add_test(ucn_common_tests tests/simplified/test_common.c ucn_common)
     target_include_directories(ucn_common_tests PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -1738,71 +1562,6 @@ if(UCN_BUILD_TESTS)
                 COMMAND ucn_persistence_concurrency_tests)
         endif()
     endif()
-    ucn_add_test(ucn_v6_config_mismatch_tests
-        tests/v6/test_v6_config_contract.c ucn_v6_config)
-    target_compile_definitions(ucn_v6_config_mismatch_tests PRIVATE
-        UCN_V6_CONFIG_MAX_BINDINGS=15
-        UCN_V6_EXPECT_MANIFEST_MISMATCH=1)
-    ucn_add_test(ucn_v6_identity_tests tests/v6/test_v6_identity.c
-        ucn_v6_identity)
-    ucn_add_test(ucn_v6_wire_tests tests/v6/test_v6_wire.c ucn_v6_wire)
-    ucn_add_test(ucn_v6_message_tests tests/v6/test_v6_message.c
-        ucn_v6_message)
-    ucn_add_test(ucn_v6_owner_tests tests/v6/test_v6_owner.c ucn_v6_owner)
-    ucn_add_test(ucn_v6_security_tests tests/v6/test_v6_security.c ucn)
-    # The security executable also composes Capability -> Route -> QoS ->
-    # optional Adapter -> relay -> destination Security -> Transfer. Keep a
-    # separately named gate so release evidence cannot hide that pipeline
-    # behind a module-local test label.
-    add_test(NAME v6_secure_multihop_pipeline
-        COMMAND ucn_v6_security_tests)
-    ucn_add_test(ucn_v6_capability_tests tests/v6/test_v6_capability.c
-        ucn_v6_capability)
-    ucn_add_test(ucn_v6_route_tests tests/v6/test_v6_route.c ucn_v6_route)
-    ucn_add_test(ucn_v6_qos_tests tests/v6/test_v6_qos.c ucn_v6_qos)
-    ucn_add_test(ucn_v6_transfer_tests tests/v6/test_v6_transfer.c
-        ucn_v6_transfer)
-    ucn_add_test(ucn_v6_public_umbrella_tests
-        tests/v6/test_v6_public_umbrella.c ucn)
-
-    if(UCN_FEATURE_REALTIME)
-        ucn_add_test(ucn_v6_realtime_tests tests/v6/test_v6_realtime.c
-            ucn_v6_realtime)
-    endif()
-    if(UCN_FEATURE_CLUSTER)
-        ucn_add_test(ucn_v6_cluster_tests tests/v6/test_v6_cluster.c
-            ucn_v6_cluster)
-        add_executable(ucn_v6_scale_sim tools/v6/ucn_v6_scale_sim.c)
-        ucn_target_defaults(ucn_v6_scale_sim)
-        target_link_libraries(ucn_v6_scale_sim PRIVATE ucn_v6_cluster)
-        add_test(NAME v6_scale_1000 COMMAND ucn_v6_scale_sim 1000)
-        add_test(NAME v6_scale_10000 COMMAND ucn_v6_scale_sim 10000)
-    endif()
-    if(UCN_FEATURE_ADAPTER)
-        ucn_add_test(ucn_v6_adapter_tests tests/v6/test_v6_adapter.c
-            ucn_v6_adapter)
-        ucn_add_test(ucn_v6_runtime_tests tests/v6/test_v6_runtime.c
-            ucn_v6_runtime)
-        if(UNIX)
-            find_package(Threads REQUIRED)
-            ucn_add_test(ucn_v6_adapter_concurrency_tests
-                tests/v6/test_v6_adapter_concurrency.c ucn_v6_adapter)
-            target_link_libraries(ucn_v6_adapter_concurrency_tests PRIVATE
-                Threads::Threads)
-        endif()
-    endif()
-
-    add_executable(ucn_v6_resource_report tools/v6/ucn_v6_resource_report.c)
-    ucn_target_defaults(ucn_v6_resource_report)
-    target_link_libraries(ucn_v6_resource_report PRIVATE ucn_v6_config)
-    add_test(NAME v6_resource_report COMMAND ucn_v6_resource_report)
-
-    add_test(NAME v6_evidence_validator_selftest
-        COMMAND ${Python3_EXECUTABLE}
-            ${CMAKE_CURRENT_SOURCE_DIR}/tools/v6/test_validate_v6_evidence.py
-            --validator
-            ${CMAKE_CURRENT_SOURCE_DIR}/tools/v6/validate_v6_evidence.py)
-
     # MinGW's GNU ld cannot open absolute archive paths containing non-ASCII
     # characters even though CMake/Ninja can build and install them.  The
     # staging root is therefore an explicit, validated contract.  TEMP is only
@@ -1837,13 +1596,9 @@ if(UCN_BUILD_TESTS)
         endif()
         string(SHA256 UCN_CONSUMER_WORK_HASH "${CMAKE_CURRENT_BINARY_DIR}")
         string(SUBSTRING "${UCN_CONSUMER_WORK_HASH}" 0 16 UCN_CONSUMER_WORK_HASH)
-        set(UCN_CONSUMER_WORK_DIR
-            "${UCN_VALIDATED_ASCII_STAGING_ROOT}/ucn-v6-consumer-${UCN_CONSUMER_WORK_HASH}")
         set(UCN_SIMPLIFIED_CONSUMER_WORK_DIR
             "${UCN_VALIDATED_ASCII_STAGING_ROOT}/ucn-v6s-consumer-${UCN_CONSUMER_WORK_HASH}")
     else()
-        set(UCN_CONSUMER_WORK_DIR
-            "${CMAKE_CURRENT_BINARY_DIR}/v6-install-consumer")
         set(UCN_SIMPLIFIED_CONSUMER_WORK_DIR
             "${CMAKE_CURRENT_BINARY_DIR}/v6s-install-consumer")
     endif()
@@ -1877,19 +1632,6 @@ if(UCN_BUILD_TESTS)
         endif()
     endif()
 
-    add_test(NAME v6_install_consumer_gate
-        COMMAND ${CMAKE_COMMAND}
-            -DUCN_SOURCE_BUILD_DIR=${CMAKE_CURRENT_BINARY_DIR}
-            -DUCN_CONSUMER_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/v6/install_consumer
-            -DUCN_CONSUMER_WORK_DIR=${UCN_CONSUMER_WORK_DIR}
-            -DUCN_TEST_GENERATOR=${CMAKE_GENERATOR}
-            -DUCN_TEST_CONFIGURATION=$<CONFIG>
-            -DUCN_EXPECT_REALTIME=${UCN_FEATURE_REALTIME}
-            -DUCN_EXPECT_CLUSTER=${UCN_FEATURE_CLUSTER}
-            -DUCN_EXPECT_ADAPTER=${UCN_FEATURE_ADAPTER}
-            "-DUCN_TEST_C_FLAGS=${CMAKE_C_FLAGS}"
-            "-DUCN_TEST_EXE_LINKER_FLAGS=${CMAKE_EXE_LINKER_FLAGS}"
-            -P ${CMAKE_CURRENT_SOURCE_DIR}/tools/v6/test_v6_install_consumer.cmake)
     add_test(NAME v6s_install_consumer_gate
         COMMAND ${CMAKE_COMMAND}
             -DUCN_SOURCE_BUILD_DIR=${CMAKE_CURRENT_BINARY_DIR}

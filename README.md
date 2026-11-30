@@ -1,8 +1,9 @@
 # UniLink / UCN v6
 
 **UniLink** 是协议品牌名，**UCN（Unified Communication Network）** 是代码与架构名称。当前
-`v6-simplified-rust` 分支维护 v6 简化版的 C 与 Rust 实现，不构建 v4/v5 双栈。v5 的最后实验快照保存在 Git 分支
-`v5-final-experimental` 与 Tag `v5.0.0-experimental-final`。
+`v6-simplified-rust` 是维护分支，只构建、安装 v6 简化版的 C 实现，并维护同协议的 Rust 实现。
+简化前的完整 V6 只在 `v6-full-reference` 供对照；原始快照仍可通过
+`v6-full-before-simplification-20260912` 找到。v5 的最后实验快照位于 `v5-final-experimental`。
 
 UCN v6 是面向 MCU 的 C99 有界通信协议实现。它把身份、Wire、安全、消息语义、路由、QoS、
 可靠传输和物理接口分层；Realtime 与 Cluster 是互不依赖的可选模块。运行时不用堆分配，
@@ -23,7 +24,7 @@ C 动态装配目前是仓库内私有入口，不是可安装的动态 SDK。�
 
 以下包括模型和独立 Owner，不表示它们全部已接入公开 Native API 或目标固件。
 
-- 单一 v6 Wire：A0～A3 地址档、CRC32C、Hop/Group/E2E 安全选择器与 canonical AAD；
+- 简化版 Wire：A0～A3 地址宽度、C0 控制和 C1 数据；C2～C5 另有格式合同与不同程度的实现，不能视为均已接通；
 - Device Principal、Realm Address Binding Generation、Bootstrap 与 Peer Reauth；
 - Q0～Q3、Delivery Guarantee、Interaction Role、64-bit Operation ID 与 durable Journal；
 - 认证 Capability、Path Frame MTU 与精确 Payload Budget；
@@ -55,7 +56,8 @@ cmake -S . -B build-nano -G Ninja `
 cmake --build build-nano --parallel
 ```
 
-安装并在外部工程消费：
+安装并在外部工程消费。若此前构建或安装过完整 V6，请使用全新的构建目录和安装前缀；
+CMake 不会自动清除旧头文件和库。
 
 ```powershell
 cmake --install build --prefix install
@@ -64,7 +66,8 @@ cmake --install build --prefix install
 # 静态发布订阅：配置 -DUCN_FEATURE_NATIVE=ON，消费者链接 UCN::native
 ```
 
-公共入口为 `#include <ucn/ucn.h>`。
+公共入口为 `#include <ucn/ucn.h>` 或 `#include <ucn/ucn_simplified.h>`，两者都只包含简化版 API。
+安装包提供 `UCN::simplified`，按配置另提供 `UCN::native` 和 `UCN::persistence`；不再导出旧 `UCN::ucn`。
 
 ## Profile 与 Feature
 
@@ -74,8 +77,9 @@ cmake --install build --prefix install
 | Lite | 常规 MCU 节点 | 2 KiB | 中等 Route、QoS、Transfer 与邻居容量 |
 | Full | 网关、簇头、高容量节点 | 8 KiB | 完整默认容量，不代表必须同时实例化全部 Owner |
 
-Realtime、Cluster、Adapter 通过 CMake Feature 开关裁剪。Feature 关闭时对应头不会由
-`<ucn/ucn.h>` 引入、对应 archive 不构建，Feature Manifest 和 Layout Hash 也会变化。
+Realtime、Group、Cluster 通过 CMake Feature 开关选择独立的简化版模块，不通过
+`<ucn/ucn.h>` 暴露私有 Owner API。Adapter 是简化版基础收发的一部分；`UCN_FEATURE_ADAPTER`
+控制的是组合模型中的该能力，不用于从基础收发库移除 Adapter。
 
 ## 重要成熟度边界
 
